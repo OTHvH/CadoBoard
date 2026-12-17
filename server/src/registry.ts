@@ -1,0 +1,97 @@
+import { readdir, readFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+
+export interface AgentManifest {
+  id: string;
+  name: string;
+  role: string;
+  kind: string;
+  slot?: string;
+  system: string;
+  tools: string[];
+  generated?: boolean;
+}
+
+/**
+ * Loads the agent roster from disk. Base chips come from agents/, fabricated
+ * peripherals from workspace/peripherals/. A bad manifest is counted and
+ * skipped — it never takes the board down.
+ */
+export class Registry {
+  readonly agents = new Map<string, AgentManifest>();
+  failures = 0;
+  lastError?: string;
+
+  constructor(private readonly dirs: { agents: string; peripherals: string }) {}
+
+  async load(): Promise<{ added: string[]; removed: string[] }> {
+    const previous = new Set(this.agents.keys());
+    const next = new Map<string, AgentManifest>();
+    this.failures = 0;
+
+    await this.readDir(this.dirs.agents, next, false);
+    await this.readDir(this.dirs.peripherals, next, true);
+
+    this.agents.clear();
+    for (const [id, manifest] of next) this.agents.set(id, manifest);
+
+    const added = [...next.keys()].filter((id) => !previous.has(id));
+    const removed = [...previous].filter((id) => !next.has(id));
+    return { added, removed };
+  }
+
+  private async readDir(
+    dir: string,
+    target: Map<string, AgentManifest>,
+    generated: boolean,
+  ): Promise<void> {
+    if (!existsSync(dir)) return;
+
+    let files: string[];
+    try {
+      files = (await readdir(dir)).filter((f) => f.endsWith(".json"));
+    } catch {
+      return;
+    }
+
+    for (const file of files) {
+      try {
+        const raw = await readFile(join(dir, file), "utf8");
+        const parsed = JSON.parse(raw);
+
+        const entries: any[] = Array.isArray(parsed) ? parsed : [parsed];
+        for (const entry of entries) {
+          const manifest = this.validate(entry, generated);
+          if (!manifest) continue;
+          if (target.has(manifest.id)) continue;
+          target.set(manifest.id, manifest);
+        }
+      } catch (error) {
+        this.failures += 1;
+        this.lastError = `${file}: ${(error as Error).message}`;
+      }
+    }
+  }
+
+  private validate(entry: any, generated: boolean): AgentManifest | null {
+    if (!entry || typeof entry !== "object") return null;
+    const { id, name, role, kind, system, slot, tools } = entry;
+
+    if (typeof id !== "string" || !/^[a-z0-9-]{2,32}$/.test(id)) return null;
+    if (typeof name !== "string" || name.length === 0) return null;
+    if (typeof role !== "string" || role.length === 0) return null;
+    if (typeof system !== "string" || system.length < 10) return null;
+
+    return {
+      id,
+      name: name.slice(0, 48),
+      role: role.slice(0, 200),
+      kind: typeof kind === "string" ? kind : "chip",
+      slot: typeof slot === "string" ? slot : undefined,
+      system,
+      tools: Array.isArray(tools) ? tools.filter((t) => typeof t === "string") : [],
+      generated,
+    };
+  }
+}
