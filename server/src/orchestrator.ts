@@ -51,7 +51,7 @@ const EXTEND_BRIEF = [
 export class Simulation {
   private readonly bus: Bus;
   private readonly governor: Governor;
-  private readonly blackboard = new Blackboard();
+  private readonly blackboard: Blackboard;
   private readonly registry: Registry;
   private readonly workspace: Workspace;
 
@@ -76,6 +76,9 @@ export class Simulation {
   };
 
   constructor(private readonly emit: (event: ServerEvent) => void) {
+    this.blackboard = new Blackboard(() => {
+      this.emit({ type: "cache", cache: this.blackboard.list() });
+    });
     this.bus = new Bus(emit);
     this.governor = new Governor((psu) => this.emit({ type: "psu", psu }));
     this.registry = new Registry({
@@ -98,6 +101,7 @@ export class Simulation {
     return {
       tick: this.tick,
       running: this.running,
+      busy: this.busy,
       dryMode: config.dry,
       booted: this.booted,
       model: config.model,
@@ -105,9 +109,16 @@ export class Simulation {
       psu: this.governor.view(),
       board: this.board,
       goal: this.goal ? { ...this.goal } : null,
+      cache: this.blackboard.list(),
       logs: this.logs.slice(-140),
       boot: this.boot,
     };
+  }
+
+  private setBusy(value: boolean): void {
+    if (this.busy === value) return;
+    this.busy = value;
+    this.emit({ type: "busy", busy: value });
   }
 
   /* ----------------------------- clock ----------------------------- */
@@ -168,6 +179,7 @@ export class Simulation {
         existing.kind = manifest.kind;
         existing.slot = manifest.slot;
         existing.generated = manifest.generated;
+        existing.web = manifest.web;
       } else {
         this.agents.set(id, {
           id,
@@ -180,6 +192,7 @@ export class Simulation {
           requests: 0,
           errors: 0,
           generated: manifest.generated,
+          web: manifest.web,
         });
       }
     }
@@ -252,12 +265,12 @@ export class Simulation {
 
     this.goal = goal;
     this.emit({ type: "goal", goal: { ...goal } });
-    this.busy = true;
+    this.setBusy(true);
 
     void this.execute(goal)
       .catch((error) => this.fail(goal, error))
       .finally(() => {
-        this.busy = false;
+        this.setBusy(false);
       });
 
     return { ok: true };
@@ -463,6 +476,16 @@ export class Simulation {
     return { done: round >= 2, result: notes.slice(-1)[0] ?? "No structured verdict returned." };
   }
 
+  /** Live board telemetry prepended to a chip's blackboard slice. */
+  private contextSlice(limit: number): string {
+    const rail = this.governor.view();
+    return [
+      `TELEMETRY (live): psu rail ${rail.status} · ${rail.rpm}/${rail.limitRpm} rpm · ${rail.active}/${rail.limitActive} active · ${rail.requestsToday}/${rail.requestBudget} requests today · ${rail.tokensToday}/${rail.tokenBudget} tokens today · tick ${this.tick}`,
+      "BLACKBOARD:",
+      this.blackboard.digest(limit),
+    ].join("\n");
+  }
+
   private async call(opts: {
     purpose: "bios" | "plan" | "synth";
     system: string;
@@ -509,7 +532,7 @@ export class Simulation {
       const result = await runTask({
         manifest,
         brief: item.brief,
-        context: this.blackboard.digest(1600),
+        context: this.contextSlice(1600),
         governor: this.governor,
         tools: this.toolContext(item.agent),
       });
@@ -574,7 +597,7 @@ export class Simulation {
     const nic = this.registry.agents.get("nic");
     if (!nic) return { ok: false, reason: "NIC agent missing" };
 
-    this.busy = true;
+    this.setBusy(true);
     this.log("info", "extension cycle — NIC asked to fabricate a peripheral");
 
     void (async () => {
@@ -585,7 +608,7 @@ export class Simulation {
         const result = await runTask({
           manifest: nic,
           brief: EXTEND_BRIEF,
-          context: this.blackboard.digest(1200),
+          context: this.contextSlice(1200),
           governor: this.governor,
           tools: this.toolContext("nic"),
           forceTool: "write_peripheral",
@@ -618,18 +641,166 @@ export class Simulation {
         });
         this.log("error", `fabrication failed: ${(error as Error).message}`, "nic");
       } finally {
-        this.busy = false;
+        this.setBusy(false);
       }
     })();
 
     return { ok: true };
   }
 
-  private toolContext(agentId: string): ToolContext {
+  /**
+   * Operator → chip. Click a chip, ask it something directly: the request
+   * enters through the NIC, the chip lights up, and its tool loop runs with
+   * the same budget, blackboard and peer channels as any dispatched unit.
+   */
+  async ask(
+    target: string,
+    question: string,
+  ): Promise<{ ok: boolean; answer?: string; tokens?: number; reason?: string }> {
+    const id = target.trim().toLowerCase();
+    const text = question.trim();
+    if (!text) return { ok: false, reason: "empty question" };
+    if (!this.booted) return { ok: false, reason: "board is still booting" };
+    if (this.busy) return { ok: false, reason: "bus busy — wait for the current run" };
+
+    const manifest = this.registry.agents.get(id);
+    if (!manifest) return { ok: false, reason: `no such chip: ${id}` };
+
+    this.setBusy(true);
+    this.log("bus", `operator → ${id}: ${short(text, 110)}`, id);
+
+    try {
+      this.bus.send({ src: "nic", dst: id, kind: "REQUEST", label: short(text, 26) });
+      this.setAgent(id, { state: "busy", task: text });
+
+      const result = await runTask({
+        manifest,
+        brief: text,
+        context: this.contextSlice(1800),
+        governor: this.governor,
+        tools: this.toolContext(id),
+      });
+
+      this.blackboard.set(`ask:${id}`, result.text, id);
+
+      const view = this.agents.get(id);
+      if (view) {
+        view.tokens += result.tokens;
+        view.requests += 1;
+      }
+
+      this.bus.send({
+        src: id,
+        dst: "nic",
+        kind: "RESPONSE",
+        label: `${result.tokens} tok`,
+        tokens: result.tokens,
+      });
+      this.setAgent(id, {
+        state: "idle",
+        task: undefined,
+        last: short(result.text, 220),
+      });
+      this.log("info", `${id} → ${short(result.text, 140)}`, id);
+
+      return { ok: true, answer: result.text, tokens: result.tokens };
+    } catch (error) {
+      const message = (error as Error).message;
+      const view = this.agents.get(id);
+      if (view) {
+        view.errors += 1;
+        view.requests += 1;
+      }
+      this.bus.send({ src: id, dst: "chipset", kind: "INTERRUPT", label: "fault" });
+      this.setAgent(id, { state: "error", task: undefined, last: message });
+      if (error instanceof BudgetError) {
+        this.log("warn", `PSU refused ${id}: ${message}`, id);
+      } else if (error instanceof LlmError) {
+        this.log("error", `${id} gateway error: ${message}`, id);
+      } else {
+        this.log("error", `${id} fault: ${message}`, id);
+      }
+      return { ok: false, reason: message };
+    } finally {
+      this.setBusy(false);
+    }
+  }
+
+  private toolContext(agentId: string, depth = 0): ToolContext {
     return {
       agentId,
       blackboard: this.blackboard,
       log: (level, text) => this.log(level, text, agentId),
+
+      askAgent: async (target, question) => {
+        if (depth > 0) return "rejected: peer questions cannot be nested";
+        if (target === agentId) return "rejected: a chip cannot ask itself";
+
+        const manifest = this.registry.agents.get(target);
+        if (!manifest) {
+          const roster = [...this.registry.agents.keys()].join(", ");
+          return `rejected: unknown chip "${target}". Roster: ${roster}`;
+        }
+
+        this.bus.send({
+          src: agentId,
+          dst: target,
+          kind: "REQUEST",
+          label: short(question, 30),
+        });
+        this.setAgent(target, { state: "busy", task: question });
+
+        try {
+          const result = await runTask({
+            manifest,
+            brief: question,
+            context: this.contextSlice(1200),
+            governor: this.governor,
+            tools: this.toolContext(target, depth + 1),
+            depth: depth + 1,
+          });
+
+          const view = this.agents.get(target);
+          if (view) {
+            view.tokens += result.tokens;
+            view.requests += 1;
+          }
+
+          this.bus.send({
+            src: target,
+            dst: agentId,
+            kind: "RESPONSE",
+            label: `${result.tokens} tok`,
+            tokens: result.tokens,
+          });
+          this.setAgent(target, {
+            state: "idle",
+            task: undefined,
+            last: short(result.text, 180),
+          });
+          this.log(
+            "bus",
+            `${agentId} asked ${target}: ${short(question, 70)} → ${short(result.text, 100)}`,
+            agentId,
+          );
+          return short(result.text, 600);
+        } catch (error) {
+          const view = this.agents.get(target);
+          if (view) view.errors += 1;
+          this.setAgent(target, {
+            state: "error",
+            task: undefined,
+            last: (error as Error).message,
+          });
+          this.log(
+            "warn",
+            `${agentId} → ${target} unanswered: ${(error as Error).message}`,
+            target,
+          );
+          return `no answer: ${(error as Error).message}`;
+        }
+      },
+
       writePeripheral: async (input) => {
         const slot = this.board.freeSlots[0];
         if (!slot) throw new Error("no free PCIe slot");

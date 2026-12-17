@@ -13,11 +13,14 @@ export class Blackboard {
   private readonly entries = new Map<string, Entry>();
   private order: string[] = [];
 
+  constructor(private readonly onChange?: () => void) {}
+
   set(key: string, value: string, by: string): void {
     const trimmed = value.trim();
     if (!trimmed) return;
     if (!this.entries.has(key)) this.order.push(key);
     this.entries.set(key, { value: trimmed, by, at: Date.now() });
+    this.onChange?.();
   }
 
   get(key: string): string | undefined {
@@ -28,9 +31,21 @@ export class Blackboard {
     return [...this.order];
   }
 
+  /** Newest first, capped: the cache of recent data the board is holding. */
+  list(limit = 40): { key: string; value: string; by: string; at: number }[] {
+    const out: { key: string; value: string; by: string; at: number }[] = [];
+    for (let i = this.order.length - 1; i >= 0 && out.length < limit; i -= 1) {
+      const key = this.order[i];
+      const entry = this.entries.get(key);
+      if (entry) out.push({ key, ...entry });
+    }
+    return out;
+  }
+
   clear(): void {
     this.entries.clear();
     this.order = [];
+    this.onChange?.();
   }
 
   /** Recent entries, oldest first, capped by characters. */

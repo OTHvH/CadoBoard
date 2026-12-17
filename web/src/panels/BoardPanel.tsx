@@ -1,4 +1,5 @@
-import type { BoardView } from "@shared/types";
+import type { BoardView, CacheEntry } from "@shared/types";
+import { CacheList } from "../components/CacheList";
 
 function formatTime(at: number): string {
   return new Date(at).toLocaleTimeString([], { hour12: false });
@@ -6,13 +7,18 @@ function formatTime(at: number): string {
 
 export function BoardPanel({
   board,
+  cache,
   onRevert,
 }: {
   board: BoardView;
+  cache: CacheEntry[];
   onRevert: (snapshotId: string) => void;
 }) {
   return (
     <div className="board-panel">
+      <span className="eyebrow">RECENT CACHE — RAM BLACKBOARD</span>
+      <CacheList cache={cache} limit={6} />
+
       <span className="eyebrow">FREE PCIe LANES</span>
       <div className="slot-row">
         {board.freeSlots.length > 0 ? (

@@ -26,6 +26,12 @@ function apply(state: Snapshot | null, event: ServerEvent): Snapshot | null {
     case "goal":
       return { ...state, goal: event.goal };
 
+    case "busy":
+      return { ...state, busy: event.busy };
+
+    case "cache":
+      return { ...state, cache: event.cache };
+
     case "log": {
       const logs = [...state.logs, event.entry];
       if (logs.length > 240) logs.splice(0, logs.length - 240);

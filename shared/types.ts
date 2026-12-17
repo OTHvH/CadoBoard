@@ -37,6 +37,7 @@ export interface AgentView {
   errors: number;
   last?: string;
   generated?: boolean;
+  web?: boolean;
 }
 
 export type PsuStatus = "dry" | "ok" | "throttled" | "exhausted";
@@ -102,9 +103,17 @@ export interface GoalView {
   error?: string;
 }
 
+export interface CacheEntry {
+  key: string;
+  value: string;
+  by: string;
+  at: number;
+}
+
 export interface Snapshot {
   tick: number;
   running: boolean;
+  busy: boolean;
   dryMode: boolean;
   booted: boolean;
   model: string;
@@ -112,6 +121,7 @@ export interface Snapshot {
   psu: PsuView;
   board: BoardView;
   goal: GoalView | null;
+  cache: CacheEntry[];
   logs: LogEntry[];
   boot: BootLine[];
 }
@@ -125,6 +135,8 @@ export type ServerEvent =
   | { type: "psu"; psu: PsuView }
   | { type: "board"; board: BoardView }
   | { type: "goal"; goal: GoalView | null }
+  | { type: "busy"; busy: boolean }
+  | { type: "cache"; cache: CacheEntry[] }
   | { type: "boot"; line: BootLine }
   | { type: "hello-miss"; reason: string };
 

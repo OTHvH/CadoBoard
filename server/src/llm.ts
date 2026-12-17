@@ -27,6 +27,8 @@ export interface ChatOptions {
   temperature?: number;
   /** Force a specific tool on the first step. */
   toolChoice?: string;
+  /** Allow the gateway's built-in web lookup for this call. */
+  web?: boolean;
   /** Only read by the dry responder; ignored on live calls. */
   meta?: Record<string, any>;
 }
@@ -71,8 +73,8 @@ async function liveChat(opts: ChatOptions): Promise<ChatResult> {
       headers: {
         "content-type": "application/json",
         authorization: `Bearer ${config.apiKey}`,
-        // Keep the board deterministic: no server-side web search rounds.
-        "x-kado-web-search": "off",
+        // Board control turns stay deterministic; gathering chips may search the web.
+        "x-kado-web-search": opts.web ? "on" : "off",
       },
       body: JSON.stringify(body),
       signal: controller.signal,

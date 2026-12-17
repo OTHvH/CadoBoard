@@ -23,7 +23,10 @@ export async function runTask(opts: {
   governor: Governor;
   tools: ToolContext;
   forceTool?: string;
+  /** 0 = dispatched by CPU, 1 = answering a peer. Peers cannot recurse further. */
+  depth?: number;
 }): Promise<TaskResult> {
+  const depth = opts.depth ?? 0;
   const started = Date.now();
   const messages: any[] = [
     { role: "system", content: opts.manifest.system },
@@ -41,7 +44,9 @@ export async function runTask(opts: {
     },
   ];
 
-  const definitions = toolsFor(opts.manifest.tools);
+  const definitions = toolsFor(opts.manifest.tools).filter((definition) =>
+    depth > 0 ? definition.function.name !== "ask_agent" : true,
+  );
   let text = "";
   let tokens = 0;
   let fabricated = false;
@@ -58,6 +63,7 @@ export async function runTask(opts: {
         tools: definitions,
         maxTokens: 700,
         temperature: 0.5,
+        web: opts.manifest.web,
         toolChoice: step === 0 ? opts.forceTool : undefined,
         meta: {
           agent: opts.manifest.id,

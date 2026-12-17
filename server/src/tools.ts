@@ -10,6 +10,8 @@ export interface ToolContext {
     role: string;
     brief: string;
   }) => Promise<string>;
+  /** Ask another chip a question and wait for its answer. */
+  askAgent: (target: string, question: string) => Promise<string>;
 }
 
 const DEFINITIONS: Record<string, any> = {
@@ -51,6 +53,22 @@ const DEFINITIONS: Record<string, any> = {
       name: "read_blackboard",
       description: "Read the current shared blackboard digest.",
       parameters: { type: "object", properties: {} },
+    },
+  },
+  ask_agent: {
+    type: "function",
+    function: {
+      name: "ask_agent",
+      description:
+        "Send a direct question to another chip on the bus (e.g. 'ram', 'gpu', 'nic', 'chipset', 'psu', 'clock') and get its answer back before you finish.",
+      parameters: {
+        type: "object",
+        properties: {
+          agent: { type: "string", description: "Target chip id." },
+          question: { type: "string", description: "One focused question, under 40 words." },
+        },
+        required: ["agent", "question"],
+      },
     },
   },
   broadcast: {
@@ -104,6 +122,13 @@ export async function runTool(
 
     case "read_blackboard":
       return ctx.blackboard.digest(2000);
+
+    case "ask_agent": {
+      const target = String(args.agent ?? "").trim().toLowerCase();
+      const question = String(args.question ?? "").trim();
+      if (!target || !question) return "rejected: agent and question are required";
+      return ctx.askAgent(target, question);
+    }
 
     case "broadcast": {
       const text = String(args.text ?? "").trim();

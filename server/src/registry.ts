@@ -11,6 +11,8 @@ export interface AgentManifest {
   system: string;
   tools: string[];
   generated?: boolean;
+  /** Let the model use the gateway's built-in web lookup on its turns. */
+  web?: boolean;
 }
 
 /**
@@ -76,7 +78,7 @@ export class Registry {
 
   private validate(entry: any, generated: boolean): AgentManifest | null {
     if (!entry || typeof entry !== "object") return null;
-    const { id, name, role, kind, system, slot, tools } = entry;
+    const { id, name, role, kind, system, slot, tools, web } = entry;
 
     if (typeof id !== "string" || !/^[a-z0-9-]{2,32}$/.test(id)) return null;
     if (typeof name !== "string" || name.length === 0) return null;
@@ -92,6 +94,7 @@ export class Registry {
       system,
       tools: Array.isArray(tools) ? tools.filter((t) => typeof t === "string") : [],
       generated,
+      web: web === true,
     };
   }
 }

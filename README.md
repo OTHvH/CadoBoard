@@ -42,6 +42,10 @@ npm start                   # serves the built UI on http://127.0.0.1:8787
 - **Click any chip** → **INSPECTOR**: role, live state (`idle` / `busy` / `error`), current task, last result, tokens, requests, faults. The active goal and its final answer sit above the chip card.
 - **CONSOLE** — every bus event, agent report, task graph and fault, colour-coded. Blue lines are bus broadcasts.
 - **BOARD STATE** — free PCIe lanes, fabricated peripherals, and the workspace snapshot list with per-snapshot `REVERT`.
+- **CACHE (RAM)** — the blackboard is the board's cache of recent data. Selecting **RAM** in the inspector (or opening **BOARD STATE**) shows what every chip has pinned, with author and timestamp.
+- **ASK <chip>** — click any chip and ask it something directly from the inspector. The request enters through the NIC, the chip lights up on its trace, runs its own tool loop with the same budget and blackboard, and streams packets while it works. Answered chips can ask peers in turn.
+- **Agents ask each other** — RAM, GPU, CHIPSET, PSU, CLOCK and NIC can call `ask_agent` mid-task: a visible `REQUEST` packet goes out, the peer lights up and answers, and a `RESPONSE` packet comes back. Peer questions cannot recurse further than one hop.
+- **Live web lookup** — the NIC is marked `"web": true` in [`agents/nic.json`](agents/nic.json), which switches Kado's built-in web search on for its turns (`x-kado-web-search: on`). It can research current facts and public pages; it cannot log in to private sites like Facebook, and its prompt tells it to say so rather than fake results.
 - **GROW BOARD** — dispatches the NIC to fabricate one new peripheral with a forced `write_peripheral` tool call. It snapshots the workspace, writes `workspace/peripherals/<id>.json`, re-enumerates the bus, and the chip appears in the next free lane. Two lanes exist; once both are full, roll one back to grow again.
 - **RESET** — clears the blackboard and the active goal.
 
@@ -51,12 +55,12 @@ npm start                   # serves the built UI on http://127.0.0.1:8787
 |---|---|---|
 | **BIOS** | Turns the operator goal into a task graph (JSON). | — |
 | **CPU0** | Plans each cycle, dispatches at most 2 units, synthesises the final answer (JSON). | `note` |
-| **RAM** | Working memory: pins the facts that must survive a cycle. | `note`, `read_blackboard` |
-| **CHIPSET** | Bus router: ordering, retries, fault isolation. | `broadcast`, `note` |
-| **GPU** | Visual cortex: turns state into structure a human can see. | `note` |
-| **NIC** | External interfaces + peripheral fabrication. | `write_peripheral`, `note`, `broadcast`, `read_blackboard` |
-| **PSU** | Budget reasoning (and the real governor below). | `note` |
-| **CLOCK** | Ordering, timing, cycle boundaries. | `note` |
+| **RAM** | Working memory / cache: pins the facts that must survive a cycle. | `note`, `read_blackboard`, `ask_agent` |
+| **CHIPSET** | Bus router: ordering, retries, fault isolation. | `broadcast`, `note`, `ask_agent` |
+| **GPU** | Visual cortex: turns state into structure a human can see. | `note`, `ask_agent` |
+| **NIC** | External interfaces, live web lookup, peripheral fabrication. | `write_peripheral`, `note`, `broadcast`, `read_blackboard`, `ask_agent` |
+| **PSU** | Budget reasoning (and the real governor below). | `note`, `ask_agent` |
+| **CLOCK** | Ordering, timing, cycle boundaries. | `note`, `ask_agent` |
 
 Agent prompts live in [`agents/`](agents) as plain JSON — edit a prompt, restart, done. Fabricated peripherals are written to `workspace/peripherals/` in the same format and loaded by the same registry.
 

@@ -39,6 +39,13 @@ app.post("/api/goal", async (request, reply) => {
   return { ok: true };
 });
 
+app.post("/api/ask", async (request, reply) => {
+  const body = request.body as { agent?: string; question?: string } | undefined;
+  const result = await sim.ask(String(body?.agent ?? ""), String(body?.question ?? ""));
+  if (!result.ok) return reply.code(409).send(result);
+  return result;
+});
+
 app.post("/api/extend", async (_request, reply) => {
   const result = sim.extend();
   if (!result.ok) return reply.code(409).send({ ok: false, reason: result.reason });

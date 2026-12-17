@@ -6,7 +6,7 @@ import { PsuMeter } from "./components/PsuMeter";
 import { useBoard } from "./lib/useBoard";
 import { BoardPanel } from "./panels/BoardPanel";
 import { ConsolePanel } from "./panels/Console";
-import { Inspector } from "./panels/Inspector";
+import { Inspector, type AskEntry } from "./panels/Inspector";
 
 type Tab = "inspector" | "console" | "board";
 
@@ -16,6 +16,7 @@ export default function App() {
   const [tab, setTab] = useState<Tab>("inspector");
   const [goalText, setGoalText] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
+  const [threads, setThreads] = useState<Record<string, AskEntry[]>>({});
 
   useEffect(() => {
     if (!notice) return;
@@ -45,6 +46,39 @@ export default function App() {
     }
   }, []);
 
+  const askAgent = useCallback(
+    async (agentId: string, question: string): Promise<{ ok: boolean; reason?: string }> => {
+      const push = (entry: AskEntry) =>
+        setThreads((previous) => ({
+          ...previous,
+          [agentId]: [...(previous[agentId] ?? []), entry].slice(-12),
+        }));
+
+      try {
+        const response = await fetch("/api/ask", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ agent: agentId, question }),
+        });
+        const data = await response.json().catch(() => ({}));
+        const ok = response.ok && Boolean(data.ok);
+        if (!ok) setNotice(String(data.reason ?? "request rejected"));
+        push({
+          q: question,
+          a: String(ok ? data.answer ?? "" : data.reason ?? "request rejected"),
+          ok,
+          at: Date.now(),
+        });
+        return { ok, reason: data.reason };
+      } catch {
+        setNotice("server unreachable");
+        push({ q: question, a: "server unreachable", ok: false, at: Date.now() });
+        return { ok: false, reason: "server unreachable" };
+      }
+    },
+    [],
+  );
+
   if (!snap) {
     return (
       <div className="boot-screen">
@@ -54,7 +88,8 @@ export default function App() {
     );
   }
 
-  const active = snap.goal?.status === "planning" || snap.goal?.status === "running";
+  const active =
+    snap.busy || snap.goal?.status === "planning" || snap.goal?.status === "running";
   const selectedAgent = snap.agents.find((agent) => agent.id === selected) ?? null;
 
   const selectAgent = (id: string) => {
@@ -165,11 +200,21 @@ export default function App() {
           </nav>
 
           <div className={`panel-body ${tab === "console" ? "panel-body-console" : ""}`}>
-            {tab === "inspector" && <Inspector agent={selectedAgent} goal={snap.goal} />}
+            {tab === "inspector" && (
+              <Inspector
+                agent={selectedAgent}
+                goal={snap.goal}
+                cache={snap.cache}
+                busy={active}
+                thread={threads[selected] ?? []}
+                onAsk={askAgent}
+              />
+            )}
             {tab === "console" && <ConsolePanel logs={snap.logs} />}
             {tab === "board" && (
               <BoardPanel
                 board={snap.board}
+                cache={snap.cache}
                 onRevert={(snapshotId) => {
                   void post("/api/revert", { snapshotId });
                 }}
