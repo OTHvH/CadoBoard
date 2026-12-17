@@ -12,6 +12,8 @@ export interface ToolContext {
   }) => Promise<string>;
   /** Ask another chip a question and wait for its answer. */
   askAgent: (target: string, question: string) => Promise<string>;
+  /** Hand a small self-contained task to a keyless free subagent. */
+  delegate: (worker: string, task: string) => Promise<string>;
 }
 
 const DEFINITIONS: Record<string, any> = {
@@ -83,6 +85,25 @@ const DEFINITIONS: Record<string, any> = {
       },
     },
   },
+  delegate: {
+    type: "function",
+    function: {
+      name: "delegate",
+      description:
+        "Delegate a small self-contained task to a keyless free subagent model outside the Kado budget. Workers: scout (facts), summarizer (compress), toolsmith (tool/JSON checks), critic (find gaps), planner (ordered steps), drafter (short prose), reasoner (trade-offs), coder (small code), generalist (anything), router (triage). Put all needed context in task; workers cannot see the blackboard and cannot use tools.",
+      parameters: {
+        type: "object",
+        properties: {
+          worker: { type: "string", description: "Subagent id, e.g. scout, critic, coder." },
+          task: {
+            type: "string",
+            description: "Self-contained task with all needed context, under 90 words.",
+          },
+        },
+        required: ["worker", "task"],
+      },
+    },
+  },
 };
 
 export function toolsFor(names: string[]): any[] {
@@ -135,6 +156,13 @@ export async function runTool(
       if (!text) return "rejected: text is required";
       ctx.log("bus", text);
       return "broadcast";
+    }
+
+    case "delegate": {
+      const worker = String(args.worker ?? "").trim().toLowerCase();
+      const task = String(args.task ?? "").trim();
+      if (!worker || !task) return "rejected: worker and task are required";
+      return ctx.delegate(worker, task);
     }
 
     default:

@@ -1,10 +1,12 @@
-import type { AgentView, BoardView } from "@shared/types";
+import type { AgentView, ArchiveView, BoardView, SubagentView } from "@shared/types";
 import {
   BOARD,
   COMPONENTS,
   SLOTS,
   SLOT_ORDER,
   STATIC_TRACES,
+  STORAGE_RECT,
+  formatBytes,
   route,
   toPathData,
 } from "./layout";
@@ -13,7 +15,11 @@ interface Props {
   agents: AgentView[];
   board: BoardView;
   selected: string | null;
+  subagents: SubagentView[];
+  archive: ArchiveView;
+  archiveOpen: boolean;
   onSelect: (id: string) => void;
+  onOpenArchive: () => void;
 }
 
 function stateOf(agents: AgentView[], id: string): string {
@@ -311,7 +317,141 @@ function Nic({ state, selected, onSelect }: { state: string; selected: boolean; 
   );
 }
 
-export function Board({ agents, board, selected, onSelect }: Props) {
+function SubHub({
+  state,
+  workers,
+  selected,
+  onSelect,
+}: {
+  state: string;
+  workers: SubagentView[];
+  selected: boolean;
+  onSelect: () => void;
+}) {
+  const rect = COMPONENTS.sub;
+  const busy = workers.filter((worker) => worker.state === "busy").length;
+  const errored = workers.filter((worker) => worker.state === "error").length;
+  return (
+    <g
+      className={`chip chip-${state} chip-hub ${selected ? "selected" : ""}`}
+      onClick={onSelect}
+    >
+      <title>
+        {`SUB hub — ${workers.length} keyless free subagents · ${busy} busy${errored ? ` · ${errored} fault` : ""}`}
+      </title>
+      <rect x={rect.x} y={rect.y} width={rect.w} height={rect.h} rx={10} className="chip-body" />
+      <rect
+        x={rect.x + 8}
+        y={rect.y + 8}
+        width={rect.w - 16}
+        height={rect.h - 16}
+        rx={4}
+        className="chip-recess hub-recess"
+      />
+      <text x={rect.x + 14} y={rect.y + 30} className="chip-name hub-name">
+        SUB
+      </text>
+      <text x={rect.x + rect.w - 22} y={rect.y + 29} className="chip-sub" textAnchor="end">
+        FREE HUB
+      </text>
+      <text x={rect.x + rect.w - 22} y={rect.y + 43} className="chip-sub" textAnchor="end">
+        {busy > 0 ? `${busy} running` : `${workers.length} models`}
+      </text>
+      {workers.slice(0, 10).map((worker, index) => {
+        const col = index % 5;
+        const row = Math.floor(index / 5);
+        return (
+          <circle
+            key={worker.id}
+            cx={rect.x + 26 + col * 24}
+            cy={rect.y + 56 + row * 18}
+            r={4.4}
+            className={`hub-led hub-led-${worker.state}`}
+          >
+            <title>{`${worker.name} · ${worker.model} · ${worker.state}`}</title>
+          </circle>
+        );
+      })}
+      <text x={rect.x + rect.w - 22} y={rect.y + 78} className="chip-sub" textAnchor="end">
+        PCIE-FREE
+      </text>
+      <text x={rect.x + rect.w / 2} y={rect.y + rect.h - 12} className="hub-foot" textAnchor="middle">
+        click to open subagent bay
+      </text>
+      <Led x={rect.x + rect.w - 14} y={rect.y + 14} state={state} />
+    </g>
+  );
+}
+
+function Nvme({
+  archive,
+  open,
+  onOpen,
+}: {
+  archive: ArchiveView;
+  open: boolean;
+  onOpen: () => void;
+}) {
+  const rect = STORAGE_RECT;
+  const fill = Math.max(0.05, Math.min(1, archive.total / 2500));
+  const writing = archive.lastAt !== undefined && Date.now() - archive.lastAt < 3500;
+  return (
+    <g className={`chip chip-storage ${open ? "selected" : ""}`} onClick={onOpen}>
+      <title>PCIE-1 · NVMe archive — click to open the storage page</title>
+      <rect x={rect.x} y={rect.y} width={rect.w} height={rect.h} rx={9} className="card-body nvme-body" />
+      <rect x={rect.x} y={rect.y} width={13} height={rect.h} rx={4} className="nvme-bar" />
+      <rect
+        x={rect.x + 28}
+        y={rect.y + 18}
+        width={58}
+        height={rect.h - 36}
+        rx={5}
+        className="nvme-controller"
+      />
+      <text x={rect.x + 57} y={rect.y + 46} className="nvme-ctl" textAnchor="middle">
+        NVMe
+      </text>
+      <text x={rect.x + 57} y={rect.y + 62} className="nvme-ctl-sub" textAnchor="middle">
+        M.2
+      </text>
+      <text x={rect.x + 102} y={rect.y + 30} className="card-title">
+        CADO ARCHIVE · PCIE-1
+      </text>
+      <text x={rect.x + 102} y={rect.y + 49} className="card-sub">
+        {archive.total.toLocaleString()} entries · {formatBytes(archive.bytes)} · {archive.path}
+      </text>
+      <rect x={rect.x + 102} y={rect.y + 62} width={280} height={6} rx={3} className="nvme-cap-track" />
+      <rect
+        x={rect.x + 102}
+        y={rect.y + 62}
+        width={280 * fill}
+        height={6}
+        rx={3}
+        className="nvme-cap-fill"
+      />
+      <text x={rect.x + rect.w - 20} y={rect.y + 30} className="card-sub nvme-open" textAnchor="end">
+        OPEN ARCHIVE →
+      </text>
+      {writing && (
+        <text x={rect.x + rect.w - 20} y={rect.y + 50} className="card-sub nvme-writing" textAnchor="end">
+          ● writing
+        </text>
+      )}
+      <Led x={rect.x + rect.w - 32} y={rect.y + rect.h - 22} state={writing ? "busy" : "idle"} />
+    </g>
+  );
+}
+
+export function Board({
+  agents,
+  board,
+  selected,
+  subagents,
+  archive,
+  archiveOpen,
+  onSelect,
+  onOpenArchive,
+}: Props) {
   const peripheralBySlot = new Map(board.peripherals.map((entry) => [entry.slot, entry]));
   const cpu = stateOf(agents, "cpu");
   const ram = stateOf(agents, "ram");
@@ -321,6 +461,7 @@ export function Board({ agents, board, selected, onSelect }: Props) {
   const psu = stateOf(agents, "psu");
   const gpu = stateOf(agents, "gpu");
   const nic = stateOf(agents, "nic");
+  const sub = stateOf(agents, "sub");
 
   return (
     <svg viewBox={`0 0 ${BOARD.w} ${BOARD.h}`} className="board-svg" role="img" aria-label="CadoBoard motherboard">
@@ -439,11 +580,20 @@ export function Board({ agents, board, selected, onSelect }: Props) {
         onSelect={() => onSelect("clock")}
       />
       <Psu state={psu} selected={selected === "psu"} onSelect={() => onSelect("psu")} />
+      <SubHub
+        state={sub}
+        workers={subagents}
+        selected={selected === "sub"}
+        onSelect={() => onSelect("sub")}
+      />
       <Gpu state={gpu} selected={selected === "gpu"} onSelect={() => onSelect("gpu")} />
       <Nic state={nic} selected={selected === "nic"} onSelect={() => onSelect("nic")} />
 
-      {/* PCIe slots: empty lanes or fabricated peripherals */}
-      {SLOT_ORDER.map((slotId) => {
+      {/* PCIE-1: permanent NVMe archive card. Click opens the storage page. */}
+      <Nvme archive={archive} open={archiveOpen} onOpen={onOpenArchive} />
+
+      {/* PCIE-2: free lane for fabricated peripherals */}
+      {SLOT_ORDER.filter((slotId) => slotId !== "PCIE-1").map((slotId) => {
         const slot = SLOTS[slotId];
         const peripheral = peripheralBySlot.get(slotId);
         if (!peripheral) {

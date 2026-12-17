@@ -147,9 +147,12 @@ export class Workspace {
     return (await this.listSnapshots())[0];
   }
 
-  /** Slots that exist on the board but hold no chip yet. */
+  /**
+   * Slots that exist on the board but hold no chip yet. PCIE-1 is permanently
+   * occupied by the NVMe archive card; PCIE-2 is the free hot-plug lane.
+   */
   freeSlots(used: string[]): string[] {
-    return ["PCIE-1", "PCIE-2"].filter((slot) => !used.includes(slot));
+    return ["PCIE-2"].filter((slot) => !used.includes(slot));
   }
 
   private async prune(): Promise<void> {

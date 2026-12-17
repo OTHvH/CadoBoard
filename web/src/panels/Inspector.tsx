@@ -1,12 +1,30 @@
 import { useState, type FormEvent } from "react";
-import type { AgentView, CacheEntry, GoalView } from "@shared/types";
+import type {
+  AgentView,
+  CacheEntry,
+  FreePoolView,
+  GoalView,
+  OpenAiView,
+  SubagentView,
+} from "@shared/types";
 import { CacheList } from "../components/CacheList";
+import { ModelSelect } from "../components/ModelSelect";
+import { SubagentBay } from "../components/SubagentBay";
 
 export interface AskEntry {
   q: string;
   a: string;
   ok: boolean;
   at: number;
+}
+
+export interface ModelControls {
+  modelLabel: string;
+  openai?: OpenAiView;
+  freeModels: string[];
+  freeEnabled: boolean;
+  assignments: Record<string, string>;
+  onAssignModel: (agentId: string, model: string) => void | Promise<void>;
 }
 
 function GoalCard({ goal }: { goal: GoalView }) {
@@ -36,11 +54,13 @@ function AgentCard({
   busy,
   thread,
   onAsk,
+  controls,
 }: {
   agent: AgentView;
   busy: boolean;
   thread: AskEntry[];
   onAsk: (agentId: string, question: string) => Promise<{ ok: boolean; reason?: string }>;
+  controls: ModelControls;
 }) {
   const [question, setQuestion] = useState("");
   const [pending, setPending] = useState(false);
@@ -59,6 +79,13 @@ function AgentCard({
   };
 
   const waiting = pending || (agent.state === "busy" && thread.length > 0);
+  const route = controls.assignments[agent.id] ?? "kado";
+  const routeLabel =
+    route === "openai"
+      ? `OpenAI · ${controls.openai?.model ?? "model"}`
+      : route.startsWith("free:")
+        ? `free pool · ${route.slice(5)}`
+        : controls.modelLabel;
 
   return (
     <section className="agent-card">
@@ -75,6 +102,7 @@ function AgentCard({
         {agent.slot && <span className="tag">{agent.slot}</span>}
         {agent.web && <span className="tag tag-mint">web</span>}
         {agent.generated && <span className="tag tag-mint">fabricated</span>}
+        {route !== "kado" && <span className="tag tag-amber">routed</span>}
       </div>
 
       <div className="metrics">
@@ -107,6 +135,23 @@ function AgentCard({
       )}
 
       {!agent.task && !agent.last && <div className="empty-small">idle — waiting on the bus</div>}
+
+      <div className="block route-block">
+        <span className="eyebrow">MODEL ROUTING</span>
+        <ModelSelect
+          value={route}
+          modelLabel={controls.modelLabel}
+          freeModels={controls.freeModels}
+          openai={controls.openai}
+          freeEnabled={controls.freeEnabled}
+          onChange={(value) => void controls.onAssignModel(agent.id, value)}
+        />
+        <div className="route-current">{routeLabel}</div>
+        <div className="ask-hint">
+          Kado turns draw from the PSU rail. Free-pool models never touch the Kado daily budget.
+          Applies from this chip&apos;s next call.
+        </div>
+      </div>
 
       <div className="block ask-box">
         <span className="eyebrow">ASK {agent.name}</span>
@@ -151,6 +196,11 @@ export function Inspector({
   busy,
   thread,
   onAsk,
+  controls,
+  subagents,
+  pool,
+  threads,
+  onSubModel,
 }: {
   agent: AgentView | null;
   goal: GoalView | null;
@@ -158,11 +208,36 @@ export function Inspector({
   busy: boolean;
   thread: AskEntry[];
   onAsk: (agentId: string, question: string) => Promise<{ ok: boolean; reason?: string }>;
+  controls: ModelControls;
+  subagents: SubagentView[];
+  pool: FreePoolView;
+  threads: Record<string, AskEntry[]>;
+  onSubModel: (worker: string, model: string) => void | Promise<void>;
 }) {
+  const isSub = agent?.id === "sub";
+
   return (
     <div className="inspector">
       {goal && <GoalCard goal={goal} />}
-      {agent ? (
+      {isSub ? (
+        <section className="agent-card sub-card">
+          <div className="row-between">
+            <div>
+              <div className="agent-name">SUB</div>
+              <div className="agent-role">{agent.role}</div>
+            </div>
+            <span className={`pill pill-state-${agent.state}`}>{agent.state}</span>
+          </div>
+          <SubagentBay
+            subagents={subagents}
+            pool={pool}
+            busy={busy}
+            threads={threads}
+            onAsk={onAsk}
+            onModel={onSubModel}
+          />
+        </section>
+      ) : agent ? (
         <>
           <AgentCard
             key={agent.id}
@@ -170,6 +245,7 @@ export function Inspector({
             busy={busy}
             thread={thread}
             onAsk={onAsk}
+            controls={controls}
           />
           {agent.id === "ram" && (
             <section className="agent-card">

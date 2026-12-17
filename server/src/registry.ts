@@ -98,3 +98,59 @@ export class Registry {
     };
   }
 }
+
+/* --------------------------- free subagents --------------------------- */
+
+export interface SubagentManifest {
+  id: string;
+  name: string;
+  role: string;
+  /** Default keyless free model on the Kilo AI Gateway. */
+  model: string;
+  system: string;
+}
+
+/**
+ * Loads the free subagent roster from subagents/*.json. Missing or malformed
+ * manifests are skipped; the rest of the board still boots.
+ */
+export async function loadSubagents(dir: string): Promise<Map<string, SubagentManifest>> {
+  const out = new Map<string, SubagentManifest>();
+  if (!existsSync(dir)) return out;
+
+  let files: string[];
+  try {
+    files = (await readdir(dir)).filter((file) => file.endsWith(".json")).sort();
+  } catch {
+    return out;
+  }
+
+  for (const file of files) {
+    try {
+      const raw = await readFile(join(dir, file), "utf8");
+      const parsed = JSON.parse(raw);
+      const entries: any[] = Array.isArray(parsed) ? parsed : [parsed];
+      for (const entry of entries) {
+        if (!entry || typeof entry !== "object") continue;
+        const { id, name, role, model, system } = entry;
+        if (typeof id !== "string" || !/^[a-z0-9-]{2,32}$/.test(id)) continue;
+        if (typeof name !== "string" || !name.trim()) continue;
+        if (typeof role !== "string" || !role.trim()) continue;
+        if (typeof model !== "string" || !model.trim()) continue;
+        if (typeof system !== "string" || system.length < 20) continue;
+        if (out.has(id)) continue;
+        out.set(id, {
+          id,
+          name: name.trim().slice(0, 48),
+          role: role.trim().slice(0, 200),
+          model: model.trim().slice(0, 140),
+          system,
+        });
+      }
+    } catch {
+      // A bad subagent file never takes the board down.
+    }
+  }
+
+  return out;
+}

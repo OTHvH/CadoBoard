@@ -38,6 +38,94 @@ export interface AgentView {
   last?: string;
   generated?: boolean;
   web?: boolean;
+  /** Synthetic chips (SUB hub, NVMe archive) are not in the registry. */
+  synthetic?: boolean;
+}
+
+/* ----------------------------- free subagents ----------------------------- */
+
+export type SubagentState = "idle" | "busy" | "error";
+
+export interface SubagentView {
+  id: string;
+  name: string;
+  role: string;
+  /** Currently assigned free model (editable in the subagent bay). */
+  model: string;
+  defaultModel: string;
+  state: SubagentState;
+  task?: string;
+  last?: string;
+  /** Last model the gateway reported serving (may differ from requested). */
+  actualModel?: string;
+  calls: number;
+  tokens: number;
+  errors: number;
+  lastAt?: number;
+  lastMs?: number;
+}
+
+export interface SubagentCall {
+  worker: string;
+  workerName: string;
+  /** Requested model. */
+  model: string;
+  actualModel?: string;
+  task: string;
+  answer?: string;
+  ok: boolean;
+  tokens: number;
+  ms: number;
+  /** Caller chip id, "cpu", or "operator". */
+  by: string;
+  at: number;
+  error?: string;
+}
+
+export interface FreePoolView {
+  enabled: boolean;
+  dry: boolean;
+  requestsHour: number;
+  limitHour: number;
+  requestsTotal: number;
+  tokensTotal: number;
+  active: number;
+  limitActive: number;
+  models: string[];
+  /** Kilo's free models may log/train on prompts — the UI warns about this. */
+  mayTrain: boolean;
+  lastError?: string;
+}
+
+/* -------------------------------- archive -------------------------------- */
+
+export interface ArchiveView {
+  total: number;
+  bytes: number;
+  path: string;
+  lastAt?: number;
+}
+
+export interface ArchiveStats extends ArchiveView {
+  byType: Record<string, number>;
+  firstAt?: number;
+  startedAt: number;
+}
+
+export interface ArchiveEntry {
+  seq: number;
+  at: number;
+  type: string;
+  data: any;
+}
+
+export interface ArchiveQuery {
+  stats: ArchiveStats;
+  entries: ArchiveEntry[];
+  matched: number;
+  /** Active time window applied to the query, if any (epoch ms). */
+  from?: number;
+  to?: number;
 }
 
 export type PsuStatus = "dry" | "ok" | "throttled" | "exhausted";
@@ -52,6 +140,14 @@ export interface PsuView {
   requestBudget: number;
   tokensToday: number;
   tokenBudget: number;
+}
+
+export interface OpenAiView {
+  enabled: boolean;
+  model: string;
+  chips: string[];
+  requestsToday: number;
+  tokensToday: number;
 }
 
 export interface PeripheralView {
@@ -117,8 +213,15 @@ export interface Snapshot {
   dryMode: boolean;
   booted: boolean;
   model: string;
+  modelLabel: string;
   agents: AgentView[];
   psu: PsuView;
+  openai?: OpenAiView;
+  subagents: SubagentView[];
+  freePool: FreePoolView;
+  archive: ArchiveView;
+  /** Effective per-chip model routing: "kado" | "openai" | "free:<model>". */
+  assignments: Record<string, string>;
   board: BoardView;
   goal: GoalView | null;
   cache: CacheEntry[];
@@ -137,6 +240,10 @@ export type ServerEvent =
   | { type: "goal"; goal: GoalView | null }
   | { type: "busy"; busy: boolean }
   | { type: "cache"; cache: CacheEntry[] }
+  | { type: "subagent"; subagent: SubagentView; call?: SubagentCall; pool: FreePoolView }
+  | { type: "freepool"; pool: FreePoolView }
+  | { type: "assignments"; assignments: Record<string, string> }
+  | { type: "archive"; archive: ArchiveView }
   | { type: "boot"; line: BootLine }
   | { type: "hello-miss"; reason: string };
 

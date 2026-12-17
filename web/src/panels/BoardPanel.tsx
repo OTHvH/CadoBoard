@@ -9,15 +9,26 @@ export function BoardPanel({
   board,
   cache,
   onRevert,
+  onOpenArchive,
 }: {
   board: BoardView;
   cache: CacheEntry[];
   onRevert: (snapshotId: string) => void;
+  onOpenArchive: () => void;
 }) {
   return (
     <div className="board-panel">
       <span className="eyebrow">RECENT CACHE — RAM BLACKBOARD</span>
       <CacheList cache={cache} limit={6} />
+
+      <span className="eyebrow">NVMe STORAGE · PCIE-1</span>
+      <button className="storage-link" type="button" onClick={onOpenArchive}>
+        <span>
+          <b>CADO ARCHIVE</b>
+          <span className="dim">everything persisted locally — logs, runs, packets, subagent calls</span>
+        </span>
+        <span className="btn tiny primary">OPEN PAGE →</span>
+      </button>
 
       <span className="eyebrow">FREE PCIe LANES</span>
       <div className="slot-row">

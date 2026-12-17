@@ -1,14 +1,36 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import type { GoalView } from "@shared/types";
 import { Board } from "./board/Board";
 import { PacketLayer } from "./board/Packets";
 import { buildGeometry } from "./board/layout";
+import { Modal } from "./components/Modal";
 import { PsuMeter } from "./components/PsuMeter";
+import { SubagentBay } from "./components/SubagentBay";
 import { useBoard } from "./lib/useBoard";
+import { ArchivePage } from "./panels/ArchivePage";
 import { BoardPanel } from "./panels/BoardPanel";
 import { ConsolePanel } from "./panels/Console";
-import { Inspector, type AskEntry } from "./panels/Inspector";
+import { AgentModal, GoalModal, PowerModal } from "./panels/DetailModals";
+import { Inspector, type AskEntry, type ModelControls } from "./panels/Inspector";
 
 type Tab = "inspector" | "console" | "board";
+type Route = "board" | "archive";
+type ModalState =
+  | { type: "agent"; id: string }
+  | { type: "subagents" }
+  | { type: "power" }
+  | { type: "goal"; goal: GoalView }
+  | null;
+
+function readRoute(): Route {
+  return window.location.hash.startsWith("#/pcie-1") ? "archive" : "board";
+}
+
+function routeLabel(model: string): string {
+  if (model === "kado") return "Kado";
+  if (model === "openai") return "OpenAI";
+  return model.replace(/^free:/, "");
+}
 
 export default function App() {
   const { snap, packets, connected } = useBoard();
@@ -17,12 +39,37 @@ export default function App() {
   const [goalText, setGoalText] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   const [threads, setThreads] = useState<Record<string, AskEntry[]>>({});
+  const [route, setRoute] = useState<Route>(readRoute);
+  const [modal, setModal] = useState<ModalState>(null);
+
+  useEffect(() => {
+    const onHash = () => setRoute(readRoute());
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
 
   useEffect(() => {
     if (!notice) return;
     const timer = window.setTimeout(() => setNotice(null), 3600);
     return () => window.clearTimeout(timer);
   }, [notice]);
+
+  /* Pop a run-complete popup when an active goal finishes. */
+  const prevGoal = useRef<{ id: string; status: string } | null>(null);
+  const goalSnapshot = snap?.goal;
+  useEffect(() => {
+    if (!goalSnapshot) {
+      prevGoal.current = null;
+      return;
+    }
+    const prev = prevGoal.current;
+    const wasActive = prev?.status === "planning" || prev?.status === "running";
+    const justFinished = goalSnapshot.status === "done" || goalSnapshot.status === "error";
+    if (prev && prev.id === goalSnapshot.id && wasActive && justFinished) {
+      setModal({ type: "goal", goal: { ...goalSnapshot } });
+    }
+    prevGoal.current = { id: goalSnapshot.id, status: goalSnapshot.status };
+  }, [goalSnapshot]);
 
   const board = snap?.board;
   const geometry = useMemo(() => (board ? buildGeometry(board) : {}), [board]);
@@ -79,6 +126,66 @@ export default function App() {
     [],
   );
 
+  const assignAgentModel = useCallback(async (agentId: string, model: string) => {
+    try {
+      const response = await fetch("/api/agent-model", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ agent: agentId, model }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data.ok) setNotice(String(data.reason ?? "routing rejected"));
+      else setNotice(`${agentId} routed → ${routeLabel(model)}`);
+    } catch {
+      setNotice("server unreachable");
+    }
+  }, []);
+
+  const assignSubModel = useCallback(async (worker: string, model: string) => {
+    try {
+      const response = await fetch("/api/subagent-model", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ worker, model }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data.ok) setNotice(String(data.reason ?? "model change rejected"));
+      else setNotice(`sub:${worker} → ${model}`);
+    } catch {
+      setNotice("server unreachable");
+    }
+  }, []);
+
+  const controls: ModelControls = useMemo(
+    () => ({
+      modelLabel: snap?.modelLabel ?? "",
+      openai: snap?.openai,
+      freeModels: snap?.freePool.models ?? [],
+      freeEnabled: snap?.freePool.enabled ?? false,
+      assignments: snap?.assignments ?? {},
+      onAssignModel: assignAgentModel,
+    }),
+    [
+      snap?.modelLabel,
+      snap?.openai,
+      snap?.freePool.models,
+      snap?.freePool.enabled,
+      snap?.assignments,
+      assignAgentModel,
+    ],
+  );
+
+  const openArchive = useCallback(() => {
+    setModal(null);
+    if (readRoute() !== "archive") window.location.hash = "#/pcie-1";
+    setRoute("archive");
+  }, []);
+
+  const closeArchive = useCallback(() => {
+    if (window.location.hash.startsWith("#/pcie-1")) window.location.hash = "#/";
+    setRoute("board");
+  }, []);
+
   if (!snap) {
     return (
       <div className="boot-screen">
@@ -88,13 +195,21 @@ export default function App() {
     );
   }
 
+  if (route === "archive") {
+    return <ArchivePage archive={snap.archive} onBack={closeArchive} />;
+  }
+
   const active =
     snap.busy || snap.goal?.status === "planning" || snap.goal?.status === "running";
   const selectedAgent = snap.agents.find((agent) => agent.id === selected) ?? null;
+  const modalAgent =
+    modal?.type === "agent" ? snap.agents.find((agent) => agent.id === modal.id) ?? null : null;
 
-  const selectAgent = (id: string) => {
+  const selectFromBoard = (id: string) => {
     setSelected(id);
     setTab("inspector");
+    if (id === "sub") setModal({ type: "subagents" });
+    else setModal({ type: "agent", id });
   };
 
   const submitGoal = async (event: FormEvent) => {
@@ -145,21 +260,49 @@ export default function App() {
           <button className="btn ghost" type="button" onClick={reset}>
             RESET
           </button>
+          <button
+            className="btn archive-btn"
+            type="button"
+            onClick={openArchive}
+            title="Open PCIE-1 NVMe archive page"
+          >
+            NVMe <span className="badge">{snap.archive.total.toLocaleString()}</span>
+          </button>
         </form>
 
-        <PsuMeter psu={snap.psu} dry={snap.dryMode} />
+        <button
+          className="psu-button"
+          type="button"
+          onClick={() => setModal({ type: "power" })}
+          title="Open power, free pool & model routing details"
+          aria-label="Open power and routing popup"
+        >
+          <PsuMeter psu={snap.psu} dry={snap.dryMode} />
+        </button>
       </header>
 
       <main className="main">
         <section className="stage">
           <div className="board-wrap">
+            <div className="board-corner board-corner-tl" />
+            <div className="board-corner board-corner-tr" />
+            <div className="board-corner board-corner-bl" />
+            <div className="board-corner board-corner-br" />
             <Board
               agents={snap.agents}
               board={snap.board}
               selected={selected}
-              onSelect={selectAgent}
+              subagents={snap.subagents}
+              archive={snap.archive}
+              archiveOpen={false}
+              onSelect={selectFromBoard}
+              onOpenArchive={openArchive}
             />
             <PacketLayer packets={packets} geometry={geometry} />
+            <div className="board-hint">
+              click a chip for its dossier · click <b>SUB</b> for free models · click <b>PCIE-1</b> for
+              the archive
+            </div>
           </div>
 
           <div className="stage-foot">
@@ -168,7 +311,15 @@ export default function App() {
             <span className="sep">·</span>
             <span>tick {snap.tick}</span>
             <span className="sep">·</span>
-            <span>{snap.dryMode ? "dry mode — no key" : `model ${snap.model}`}</span>
+            <span className="foot-model">{snap.modelLabel}</span>
+            <span className="sep">·</span>
+            <span>{snap.dryMode ? "dry mode" : "Kado live"}</span>
+            <span className="sep">·</span>
+            <span>
+              free {snap.freePool.requestsHour}/{snap.freePool.limitHour || 0} this hr
+            </span>
+            <span className="sep">·</span>
+            <span>archive {snap.archive.total.toLocaleString()}</span>
             <span className="sep">·</span>
             <span>{snap.agents.length} chips</span>
           </div>
@@ -208,6 +359,11 @@ export default function App() {
                 busy={active}
                 thread={threads[selected] ?? []}
                 onAsk={askAgent}
+                controls={controls}
+                subagents={snap.subagents}
+                pool={snap.freePool}
+                threads={threads}
+                onSubModel={assignSubModel}
               />
             )}
             {tab === "console" && <ConsolePanel logs={snap.logs} />}
@@ -218,11 +374,55 @@ export default function App() {
                 onRevert={(snapshotId) => {
                   void post("/api/revert", { snapshotId });
                 }}
+                onOpenArchive={openArchive}
               />
             )}
           </div>
         </aside>
       </main>
+
+      {modal?.type === "agent" && modalAgent && (
+        <AgentModal
+          agent={modalAgent}
+          goal={snap.goal}
+          thread={threads[modalAgent.id] ?? []}
+          busy={active}
+          snap={snap}
+          packets={packets}
+          onAsk={askAgent}
+          controls={controls}
+          onClose={() => setModal(null)}
+        />
+      )}
+
+      {modal?.type === "subagents" && (
+        <Modal
+          eyebrow="FREE SUBAGENT HUB · SUB"
+          title="SUB · keyless free models"
+          subtitle="Tiny off-budget tasks delegated to public free models. Clicks leave a visible packet trail on the board."
+          onClose={() => setModal(null)}
+          size="xl"
+        >
+          <SubagentBay
+            subagents={snap.subagents}
+            pool={snap.freePool}
+            busy={active}
+            threads={threads}
+            onAsk={askAgent}
+            onModel={assignSubModel}
+          />
+        </Modal>
+      )}
+
+      {modal?.type === "power" && <PowerModal snap={snap} onClose={() => setModal(null)} />}
+
+      {modal?.type === "goal" && (
+        <GoalModal
+          goal={snap.goal ?? modal.goal}
+          onClose={() => setModal(null)}
+          onOpenArchive={openArchive}
+        />
+      )}
 
       {notice && <div className="notice">{notice}</div>}
     </div>

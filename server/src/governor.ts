@@ -12,9 +12,19 @@ export class BudgetError extends Error {
   }
 }
 
+export interface GovernorLimits {
+  readonly rpm: number;
+  readonly active: number;
+  readonly dailyRequests: number;
+  readonly dailyTokens: number;
+}
+
 /**
- * PSU: the board's power supply. Every inference call draws from it, and when
- * the rail sags the whole board throttles instead of melting down.
+ * PSU: the board's power supply. Every Kado inference call draws from it, and
+ * when the rail sags the whole board throttles instead of melting down.
+ *
+ * A second instance can meter the optional OpenAI provider with its own limits,
+ * so OpenAI usage never eats Kado's daily quota.
  */
 export class Governor {
   private stamps: number[] = [];
@@ -22,9 +32,15 @@ export class Governor {
   private requestsToday = 0;
   private tokensToday = 0;
   private day = today();
-  private status: PsuStatus = config.dry ? "dry" : "ok";
+  private status: PsuStatus;
 
-  constructor(private readonly onChange: (view: PsuView) => void) {}
+  constructor(
+    private readonly onChange: (view: PsuView) => void,
+    private readonly limits: GovernorLimits = config.limits,
+    private readonly dry = config.dry,
+  ) {
+    this.status = dry ? "dry" : "ok";
+  }
 
   view(): PsuView {
     this.rollDay();
@@ -32,18 +48,18 @@ export class Governor {
     return {
       status: this.status,
       rpm: this.stamps.length,
-      limitRpm: config.limits.rpm,
+      limitRpm: this.limits.rpm,
       active: this.active,
-      limitActive: config.limits.active,
+      limitActive: this.limits.active,
       requestsToday: this.requestsToday,
-      requestBudget: config.limits.dailyRequests,
+      requestBudget: this.limits.dailyRequests,
       tokensToday: this.tokensToday,
-      tokenBudget: config.limits.dailyTokens,
+      tokenBudget: this.limits.dailyTokens,
     };
   }
 
   async acquire(): Promise<void> {
-    if (config.dry) {
+    if (this.dry) {
       this.requestsToday += 1;
       this.emit();
       return;
@@ -53,22 +69,22 @@ export class Governor {
       this.rollDay();
       this.trimWindow();
 
-      if (this.requestsToday >= config.limits.dailyRequests) {
+      if (this.requestsToday >= this.limits.dailyRequests) {
         this.status = "exhausted";
         this.emit();
         throw new BudgetError("daily request budget exhausted", "requests");
       }
-      if (this.tokensToday >= config.limits.dailyTokens) {
+      if (this.tokensToday >= this.limits.dailyTokens) {
         this.status = "exhausted";
         this.emit();
         throw new BudgetError("daily token budget exhausted", "tokens");
       }
-      if (this.active >= config.limits.active) {
+      if (this.active >= this.limits.active) {
         this.setStatus("throttled");
         await sleep(200);
         continue;
       }
-      if (this.stamps.length >= config.limits.rpm) {
+      if (this.stamps.length >= this.limits.rpm) {
         this.setStatus("throttled");
         await sleep(500);
         continue;
@@ -112,7 +128,7 @@ export class Governor {
     this.day = current;
     this.requestsToday = 0;
     this.tokensToday = 0;
-    this.status = config.dry ? "dry" : "ok";
+    this.status = this.dry ? "dry" : "ok";
   }
 }
 

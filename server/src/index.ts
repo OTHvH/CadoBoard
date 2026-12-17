@@ -64,6 +64,41 @@ app.post("/api/reset", async () => {
   return { ok: true };
 });
 
+app.get("/api/archive", async (request) => {
+  const query = request.query as {
+    limit?: string;
+    offset?: string;
+    type?: string;
+    q?: string;
+    from?: string;
+    to?: string;
+  };
+  const from = query.from !== undefined && query.from !== "" ? Number(query.from) : undefined;
+  const to = query.to !== undefined && query.to !== "" ? Number(query.to) : undefined;
+  return sim.archiveQuery({
+    limit: Number(query.limit) || 400,
+    offset: Number(query.offset) || 0,
+    type: query.type,
+    q: query.q,
+    from: Number.isFinite(from) ? from : undefined,
+    to: Number.isFinite(to) ? to : undefined,
+  });
+});
+
+app.post("/api/agent-model", async (request, reply) => {
+  const body = request.body as { agent?: string; model?: string } | undefined;
+  const result = await sim.setAgentModel(String(body?.agent ?? ""), String(body?.model ?? ""));
+  if (!result.ok) return reply.code(409).send(result);
+  return result;
+});
+
+app.post("/api/subagent-model", async (request, reply) => {
+  const body = request.body as { worker?: string; model?: string } | undefined;
+  const result = await sim.setSubagentModel(String(body?.worker ?? ""), String(body?.model ?? ""));
+  if (!result.ok) return reply.code(409).send(result);
+  return result;
+});
+
 app.get("/ws", { websocket: true }, (connection) => {
   const socket: any = (connection as any).socket ?? connection;
   sockets.add(socket);
@@ -129,7 +164,10 @@ const banner = [
   "  └─────────────────────────────────────────────┘",
   "",
   `  server   http://${config.host}:${config.port}`,
-  `  gateway  ${config.dry ? "dry mode (no key)" : `${config.baseUrl} · ${config.model}`}`,
+  `  gateway  ${config.dry ? "dry mode (no key)" : `${config.baseUrl} · ${config.modelLabel}`}`,
+  `  free     ${config.free.enabled ? `${config.free.models.length} keyless models via ${config.free.baseUrl}` : "disabled"}`,
+  `  openai   ${config.openai.enabled ? `routed chips: ${config.openai.chips.join(", ") || "(none — pick in UI)"}` : "dormant (add OPENAI_API_KEY + OPENAI_MODEL to .env)"}`,
+  `  archive  ${config.dirs.archive}/events.jsonl`,
   `  ui       http://localhost:5173  (dev)  ·  http://${config.host}:${config.port}  (built)`,
   "",
 ].join("\n");

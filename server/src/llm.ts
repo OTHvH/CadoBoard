@@ -1,6 +1,8 @@
 import { config } from "./config.ts";
 import { sleep } from "./util.ts";
 
+export type ProviderName = "kado" | "openai" | "free";
+
 export interface ToolCall {
   id: string;
   name: string;
@@ -14,6 +16,10 @@ export interface ChatResult {
   /** Raw assistant tool_calls, needed to replay the exchange back to the model. */
   rawToolCalls: any[];
   ms: number;
+  /** Provider that actually served the request. */
+  provider: ProviderName;
+  /** Model name the provider reported serving. */
+  model: string;
 }
 
 export type Purpose = "bios" | "plan" | "synth" | "work";
@@ -27,8 +33,12 @@ export interface ChatOptions {
   temperature?: number;
   /** Force a specific tool on the first step. */
   toolChoice?: string;
-  /** Allow the gateway's built-in web lookup for this call. */
+  /** Allow Kado's built-in web lookup for this call (Kado provider only). */
   web?: boolean;
+  /** Provider to use (defaults to kado). */
+  provider?: ProviderName;
+  /** Model override for this call (used by the free pool / routed chips). */
+  model?: string;
   /** Only read by the dry responder; ignored on live calls. */
   meta?: Record<string, any>;
 }
@@ -45,49 +55,111 @@ export class LlmError extends Error {
 
 export async function chat(opts: ChatOptions): Promise<ChatResult> {
   if (config.dry) return dryChat(opts);
-  return liveChat(opts);
+  return liveChat(opts, opts.provider ?? "kado");
 }
 
-async function liveChat(opts: ChatOptions): Promise<ChatResult> {
-  const started = Date.now();
-  const body: Record<string, unknown> = {
+interface ResolvedProvider {
+  name: ProviderName;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  timeoutMs: number;
+}
+
+function resolveProvider(opts: ChatOptions): ResolvedProvider {
+  const provider = opts.provider ?? "kado";
+
+  if (provider === "free") {
+    return {
+      name: "free",
+      baseUrl: config.free.baseUrl,
+      apiKey: config.free.apiKey,
+      model: opts.model ?? "kilo-auto/free",
+      timeoutMs: config.free.timeoutMs,
+    };
+  }
+
+  if (provider === "openai") {
+    if (!config.openai.enabled) {
+      throw new LlmError(
+        "openai provider is not configured — set OPENAI_API_KEY and OPENAI_MODEL in .env",
+        400,
+      );
+    }
+    return {
+      name: "openai",
+      baseUrl: config.openai.baseUrl,
+      apiKey: config.openai.apiKey,
+      model: opts.model ?? config.openai.model,
+      timeoutMs: 90_000,
+    };
+  }
+
+  return {
+    name: "kado",
+    baseUrl: config.baseUrl,
+    apiKey: config.apiKey,
     model: config.model,
-    messages: opts.messages,
-    temperature: opts.temperature ?? 0.6,
-    max_tokens: opts.maxTokens ?? 900,
-    safety_identifier: config.installId,
+    timeoutMs: 90_000,
   };
+}
+
+async function liveChat(opts: ChatOptions, providerName: ProviderName): Promise<ChatResult> {
+  const started = Date.now();
+  const provider = resolveProvider({ ...opts, provider: providerName });
+  const body: Record<string, unknown> = {
+    model: provider.model,
+    messages: opts.messages,
+  };
+
+  if (provider.name === "openai") {
+    // OpenAI reasoning models prefer max_completion_tokens and may reject temperature.
+    body.max_completion_tokens = opts.maxTokens ?? 900;
+  } else {
+    body.temperature = opts.temperature ?? 0.6;
+    body.max_tokens = opts.maxTokens ?? 900;
+  }
+
+  if (provider.name === "kado") body.safety_identifier = config.installId;
   if (opts.tools?.length) body.tools = opts.tools;
-  if (opts.json) body.response_format = { type: "json_object" };
+  if (opts.json && provider.name !== "free") body.response_format = { type: "json_object" };
   if (opts.toolChoice && opts.tools?.length) {
     body.tool_choice = { type: "function", function: { name: opts.toolChoice } };
   }
 
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (provider.apiKey) headers.authorization = `Bearer ${provider.apiKey}`;
+  if (provider.name === "kado") {
+    // Board control turns stay deterministic; gathering chips may search the web.
+    headers["x-kado-web-search"] = opts.web ? "on" : "off";
+  }
+
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 90_000);
+  const timeout = setTimeout(() => controller.abort(), provider.timeoutMs);
 
   let res: Response;
   try {
-    res = await fetch(`${config.baseUrl}/chat/completions`, {
+    res = await fetch(`${provider.baseUrl}/chat/completions`, {
       method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${config.apiKey}`,
-        // Board control turns stay deterministic; gathering chips may search the web.
-        "x-kado-web-search": opts.web ? "on" : "off",
-      },
+      headers,
       body: JSON.stringify(body),
       signal: controller.signal,
     });
   } catch (error) {
-    throw new LlmError(`network error: ${(error as Error).message}`);
+    const reason = (error as Error).name === "AbortError"
+      ? `timed out after ${Math.round(provider.timeoutMs / 1000)}s`
+      : (error as Error).message;
+    throw new LlmError(`${provider.name} network error: ${reason}`);
   } finally {
     clearTimeout(timeout);
   }
 
   if (!res.ok) {
     const detail = await res.text().catch(() => "");
-    throw new LlmError(`gateway ${res.status}: ${detail.slice(0, 300)}`, res.status);
+    throw new LlmError(
+      `${provider.name} gateway ${res.status}: ${detail.slice(0, 320)}`,
+      res.status,
+    );
   }
 
   const data: any = await res.json();
@@ -100,12 +172,24 @@ async function liveChat(opts: ChatOptions): Promise<ChatResult> {
   }));
 
   return {
-    text: typeof choice.content === "string" ? choice.content : "",
+    text: textOf(choice.content),
     tokens: Number(data?.usage?.total_tokens ?? 0),
     toolCalls,
     rawToolCalls,
     ms: Date.now() - started,
+    provider: provider.name,
+    model: typeof data?.model === "string" && data.model ? data.model : provider.model,
   };
+}
+
+function textOf(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part: any) => (typeof part === "string" ? part : typeof part?.text === "string" ? part.text : ""))
+      .join("");
+  }
+  return "";
 }
 
 function safeParse(value: unknown): Record<string, any> {
@@ -124,7 +208,7 @@ function safeParse(value: unknown): Record<string, any> {
 
 async function dryChat(opts: ChatOptions): Promise<ChatResult> {
   const started = Date.now();
-  await sleep(700 + Math.random() * 1200);
+  await sleep(350 + Math.random() * 650);
   const answer = dryAnswer(opts);
   const tokens = Math.round(
     (JSON.stringify(opts.messages).length + answer.text.length) / 4,
@@ -137,6 +221,8 @@ async function dryChat(opts: ChatOptions): Promise<ChatResult> {
       type: "function",
       function: { name: call.name, arguments: JSON.stringify(call.args) },
     })),
+    provider: opts.provider ?? "kado",
+    model: opts.model ?? config.model,
     ms: Date.now() - started,
   };
 }

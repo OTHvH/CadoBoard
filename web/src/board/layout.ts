@@ -19,6 +19,7 @@ export const COMPONENTS: Record<string, Rect> = {
   cpu: { x: 280, y: 150, w: 280, h: 280 },
   ram: { x: 690, y: 130, w: 290, h: 350 },
   psu: { x: 1230, y: 120, w: 240, h: 140 },
+  sub: { x: 1230, y: 270, w: 240, h: 120 },
   nic: { x: 1250, y: 420, w: 200, h: 120 },
   chipset: { x: 600, y: 520, w: 200, h: 170 },
   bios: { x: 140, y: 560, w: 130, h: 90 },
@@ -26,9 +27,14 @@ export const COMPONENTS: Record<string, Rect> = {
   gpu: { x: 180, y: 720, w: 520, h: 120 },
 };
 
-/** Empty PCIe lanes waiting for a fabricated peripheral. */
+/**
+ * PCIe lanes. PCIE-1 is permanently populated by the NVMe archive card
+ * (rendered separately); PCIE-2 is the free lane for fabricated peripherals.
+ */
+export const STORAGE_RECT: Rect = { x: 900, y: 690, w: 520, h: 92 };
+
 export const SLOTS: Record<string, Rect> = {
-  "PCIE-1": { x: 900, y: 690, w: 520, h: 92 },
+  "PCIE-1": STORAGE_RECT,
   "PCIE-2": { x: 900, y: 800, w: 520, h: 80 },
 };
 
@@ -42,7 +48,7 @@ export function buildGeometry(board: BoardView): Record<string, Rect> {
   const geometry: Record<string, Rect> = { ...COMPONENTS };
   for (const peripheral of board.peripherals) {
     const slot = SLOTS[peripheral.slot];
-    if (slot) geometry[peripheral.id] = slot;
+    if (slot && peripheral.slot !== "PCIE-1") geometry[peripheral.id] = slot;
   }
   return geometry;
 }
@@ -115,10 +121,20 @@ export const STATIC_TRACES: { from: string; to: string; seed: number; weight?: n
   { from: "chipset", to: "gpu", seed: 8 },
   { from: "clock", to: "chipset", seed: 9 },
   { from: "nic", to: "psu", seed: 11, weight: 1.6 },
+  { from: "sub", to: "cpu", seed: 5, weight: 2 },
+  { from: "sub", to: "chipset", seed: 3, weight: 2 },
+  { from: "nic", to: "sub", seed: 4, weight: 1.6 },
 ];
 
 export function routeFor(from: string, to: string, geometry: Record<string, Rect>): Point[] {
   const a = geometry[from] ?? geometry.chipset ?? COMPONENTS.chipset;
   const b = geometry[to] ?? geometry.chipset ?? COMPONENTS.chipset;
   return route(a, b, hashString(`${from}>${to}`));
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }

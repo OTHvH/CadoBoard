@@ -32,6 +32,23 @@ function apply(state: Snapshot | null, event: ServerEvent): Snapshot | null {
     case "cache":
       return { ...state, cache: event.cache };
 
+    case "archive":
+      return { ...state, archive: event.archive };
+
+    case "assignments":
+      return { ...state, assignments: event.assignments };
+
+    case "freepool":
+      return { ...state, freePool: event.pool };
+
+    case "subagent": {
+      const exists = state.subagents.some((worker) => worker.id === event.subagent.id);
+      const subagents = exists
+        ? state.subagents.map((worker) => (worker.id === event.subagent.id ? event.subagent : worker))
+        : [...state.subagents, event.subagent];
+      return { ...state, subagents, freePool: event.pool };
+    }
+
     case "log": {
       const logs = [...state.logs, event.entry];
       if (logs.length > 240) logs.splice(0, logs.length - 240);

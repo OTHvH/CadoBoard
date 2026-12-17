@@ -1,20 +1,28 @@
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
 import type {
   AgentView,
+  ArchiveQuery,
   BoardView,
   BootLine,
   GoalView,
   LogEntry,
   LogLevel,
+  OpenAiView,
   ServerEvent,
   Snapshot,
+  SubagentCall,
+  SubagentView,
 } from "../../shared/types.ts";
+import { ArchiveStore } from "./archive.ts";
 import { Blackboard } from "./blackboard.ts";
 import { Bus } from "./bus.ts";
 import { config } from "./config.ts";
+import { FreePool } from "./freepool.ts";
 import { BudgetError, Governor } from "./governor.ts";
-import { chat, LlmError } from "./llm.ts";
-import { Registry } from "./registry.ts";
-import { runTask } from "./runtime.ts";
+import { chat, LlmError, type ChatOptions, type ChatResult, type ProviderName } from "./llm.ts";
+import { loadSubagents, Registry, type SubagentManifest } from "./registry.ts";
+import { runTask, type ChatInvoker } from "./runtime.ts";
 import { Workspace } from "./workspace.ts";
 import { parseJson, short, sleep, uid } from "./util.ts";
 import type { ToolContext } from "./tools.ts";
@@ -27,10 +35,16 @@ interface QueueItem {
   done: boolean;
 }
 
+interface ModelChoice {
+  provider: ProviderName;
+  model?: string;
+  label: string;
+}
+
 const POST_CODES: [string, string][] = [
   ["0x01", "CPU microcode signature verified"],
   ["0x02", "DRAM training — 4 slots, 128K context window"],
-  ["0x03", "PCIe enumeration — lanes open for hot-plug"],
+  ["0x03", "PCIe enumeration — NVMe archive on PCIE-1, PCIE-2 free"],
   ["0x04", "Power rails nominal — governor armed"],
   ["0x05", "Agent manifests loaded from disk"],
   ["0x06", "Bus arbitration online"],
@@ -39,18 +53,44 @@ const POST_CODES: [string, string][] = [
 
 const EXTEND_BRIEF = [
   "The operator asked the board to grow.",
-  "Fabricate exactly one new peripheral agent for a free PCIe slot.",
+  "Fabricate exactly one new peripheral agent for the free PCIe slot.",
   "Pick a capability the board genuinely lacks right now, give it a short chip name,",
   "and describe its role in one sentence. Use the write_peripheral tool.",
 ].join(" ");
 
+async function readJsonMap(path: string): Promise<Record<string, string>> {
+  try {
+    const raw = await readFile(path, "utf8");
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const out: Record<string, string> = {};
+    if (parsed && typeof parsed === "object") {
+      for (const [key, value] of Object.entries(parsed)) {
+        if (typeof value === "string") out[key] = value;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+async function writeJsonMap(path: string, map: Record<string, string>): Promise<void> {
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, JSON.stringify(map, null, 2), "utf8");
+}
+
 /**
- * The board. Owns the clock, the bus, the blackboard, the power governor and
- * the run loop that turns an operator goal into bus traffic.
+ * The board. Owns the clock, the bus, the blackboard, the power governor, the
+ * free subagent pool, the NVMe archive and the run loop that turns an
+ * operator goal into bus traffic.
  */
 export class Simulation {
+  private readonly rawEmit: (event: ServerEvent) => void;
+  private readonly archive: ArchiveStore;
   private readonly bus: Bus;
   private readonly governor: Governor;
+  private readonly openaiGovernor: Governor;
+  private readonly freePool: FreePool;
   private readonly blackboard: Blackboard;
   private readonly registry: Registry;
   private readonly workspace: Workspace;
@@ -58,6 +98,10 @@ export class Simulation {
   private readonly agents = new Map<string, AgentView>();
   private readonly logs: LogEntry[] = [];
   private readonly boot: BootLine[] = [];
+
+  private subagents = new Map<string, SubagentManifest>();
+  private readonly subViews = new Map<string, SubagentView>();
+  private assignments: Record<string, string> = {};
 
   private tick = 0;
   private logSeq = 0;
@@ -72,15 +116,19 @@ export class Simulation {
     version: 0,
     peripherals: [],
     snapshots: [],
-    freeSlots: ["PCIE-1", "PCIE-2"],
+    freeSlots: ["PCIE-2"],
   };
 
   constructor(private readonly emit: (event: ServerEvent) => void) {
+    this.rawEmit = emit;
+    this.archive = new ArchiveStore(config.dirs.archive);
     this.blackboard = new Blackboard(() => {
-      this.emit({ type: "cache", cache: this.blackboard.list() });
+      this.emitEvent({ type: "cache", cache: this.blackboard.list() });
     });
-    this.bus = new Bus(emit);
-    this.governor = new Governor((psu) => this.emit({ type: "psu", psu }));
+    this.bus = new Bus((event) => this.emitEvent(event));
+    this.governor = new Governor((psu) => this.emitEvent({ type: "psu", psu }), config.limits, config.dry);
+    this.openaiGovernor = new Governor(() => undefined, config.openai.limits, config.dry);
+    this.freePool = new FreePool((pool) => this.emitEvent({ type: "freepool", pool }));
     this.registry = new Registry({
       agents: config.dirs.agents,
       peripherals: `${config.dirs.workspace}/peripherals`,
@@ -90,9 +138,26 @@ export class Simulation {
 
   async init(): Promise<void> {
     await this.workspace.init();
+    await this.archive.init();
+    await this.loadSubagentRoster();
+    this.assignments = await readJsonMap(config.dirs.agentModels);
     await this.reloadAgents(true);
     this.startClock();
     void this.bootSequence();
+  }
+
+  /* ----------------------------- archive ----------------------------- */
+
+  /** Send to the wire, append to the NVMe archive, and announce archive growth. */
+  private emitEvent(event: ServerEvent): void {
+    this.rawEmit(event);
+    if (this.archive.record(event)) {
+      this.rawEmit({ type: "archive", archive: this.archive.view() });
+    }
+  }
+
+  archiveQuery(opts: { limit?: number; offset?: number; type?: string; q?: string; from?: number; to?: number }): ArchiveQuery {
+    return this.archive.query(opts);
   }
 
   /* ----------------------------- state ----------------------------- */
@@ -105,20 +170,37 @@ export class Simulation {
       dryMode: config.dry,
       booted: this.booted,
       model: config.model,
+      modelLabel: config.modelLabel,
       agents: [...this.agents.values()].map((agent) => ({ ...agent })),
       psu: this.governor.view(),
+      openai: this.openaiView(),
+      subagents: [...this.subViews.values()].map((view) => ({ ...view })),
+      freePool: this.freePool.view(),
+      archive: this.archive.view(),
+      assignments: this.effectiveAssignments(),
       board: this.board,
       goal: this.goal ? { ...this.goal } : null,
       cache: this.blackboard.list(),
-      logs: this.logs.slice(-140),
+      logs: this.logs.slice(-180),
       boot: this.boot,
+    };
+  }
+
+  private openaiView(): OpenAiView {
+    const view = this.openaiGovernor.view();
+    return {
+      enabled: config.openai.enabled,
+      model: config.openai.model,
+      chips: [...config.openai.chips],
+      requestsToday: view.requestsToday,
+      tokensToday: view.tokensToday,
     };
   }
 
   private setBusy(value: boolean): void {
     if (this.busy === value) return;
     this.busy = value;
-    this.emit({ type: "busy", busy: value });
+    this.emitEvent({ type: "busy", busy: value });
   }
 
   /* ----------------------------- clock ----------------------------- */
@@ -126,7 +208,7 @@ export class Simulation {
   private startClock(): void {
     this.timer = setInterval(() => {
       this.tick += 1;
-      this.emit({ type: "tick", tick: this.tick, running: this.running });
+      this.emitEvent({ type: "tick", tick: this.tick, running: this.running });
 
       if (this.tick % 5 === 0) {
         this.bus.send({ src: "clock", dst: "chipset", kind: "DMA", label: "TSC refresh" });
@@ -150,21 +232,43 @@ export class Simulation {
       await sleep(230);
       const line: BootLine = { code, text };
       this.boot.push(line);
-      this.emit({ type: "boot", line });
+      this.emitEvent({ type: "boot", line });
       this.log("info", `${code}  ${text}`);
     }
 
     this.booted = true;
     this.running = true;
+    this.log("info", "NVMe archive armed — every event is appended to archive/events.jsonl");
     this.log(
       "info",
       config.dry
-        ? "dry mode — no API key, responses are local stand-ins"
-        : `gateway ${config.baseUrl} · model ${config.model}`,
+        ? `dry mode — no Kado key, responses are local stand-ins · ${config.modelLabel}`
+        : `gateway ${config.baseUrl} · ${config.modelLabel} · free pool ${config.free.enabled ? `${config.free.models.length} models` : "off"}`,
     );
   }
 
   /* ----------------------------- roster ----------------------------- */
+
+  private async loadSubagentRoster(): Promise<void> {
+    this.subagents = await loadSubagents(config.dirs.subagents);
+    const saved = await readJsonMap(config.dirs.subagentModels);
+    for (const worker of this.subagents.values()) {
+      const savedModel = saved[worker.id];
+      const model =
+        savedModel && config.free.models.includes(savedModel) ? savedModel : worker.model;
+      this.subViews.set(worker.id, {
+        id: worker.id,
+        name: worker.name,
+        role: worker.role,
+        model,
+        defaultModel: worker.model,
+        state: "idle",
+        calls: 0,
+        tokens: 0,
+        errors: 0,
+      });
+    }
+  }
 
   private async reloadAgents(initial = false): Promise<void> {
     if (this.reverting) return;
@@ -198,7 +302,22 @@ export class Simulation {
     }
 
     for (const id of [...this.agents.keys()]) {
+      if (id === "sub") continue;
       if (!this.registry.agents.has(id)) this.agents.delete(id);
+    }
+
+    if (!this.agents.has("sub")) {
+      this.agents.set("sub", {
+        id: "sub",
+        name: "SUB",
+        role: "Free subagent hub — dispatches small tasks to keyless models outside the Kado budget.",
+        kind: "hub",
+        state: "idle",
+        tokens: 0,
+        requests: 0,
+        errors: 0,
+        synthetic: true,
+      });
     }
 
     const peripherals = await this.workspace.listPeripherals();
@@ -215,8 +334,9 @@ export class Simulation {
       freeSlots: this.workspace.freeSlots(peripherals.map((entry) => entry.slot)),
     };
 
-    this.emit({ type: "board", board: this.board });
-    for (const agent of this.agents.values()) this.emit({ type: "agent", agent: { ...agent } });
+    this.syncSubHub(false);
+    this.emitEvent({ type: "board", board: this.board });
+    for (const agent of this.agents.values()) this.emitEvent({ type: "agent", agent: { ...agent } });
 
     if (!initial && result.added.length > 0) {
       this.log("info", `hot-plug: ${result.added.join(", ")}`);
@@ -247,6 +367,241 @@ export class Simulation {
     this.log("warn", `board restored to snapshot ${latest.id}`);
   }
 
+  /* --------------------------- model routing --------------------------- */
+
+  private effectiveAssignment(agentId: string): string {
+    const stored = this.assignments[agentId];
+    if (stored) return stored;
+    if (config.openai.enabled && config.openai.chips.includes(agentId)) return "openai";
+    return "kado";
+  }
+
+  private effectiveAssignments(): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const id of this.registry.agents.keys()) out[id] = this.effectiveAssignment(id);
+    return out;
+  }
+
+  private resolveAssignment(agentId: string): ModelChoice {
+    const raw = this.effectiveAssignment(agentId);
+    if (raw === "openai" && config.openai.enabled) {
+      return { provider: "openai", model: config.openai.model, label: `OpenAI · ${config.openai.model}` };
+    }
+    if (raw.startsWith("free:")) {
+      const model = raw.slice(5).trim();
+      if (model && config.free.enabled) {
+        return { provider: "free", model, label: `free · ${model}` };
+      }
+    }
+    return { provider: "kado", model: config.model, label: config.modelLabel };
+  }
+
+  private invokerFor(agentId: string): ChatInvoker {
+    const choice = this.resolveAssignment(agentId);
+
+    if (choice.provider === "free" && choice.model) {
+      return (opts) => this.freePool.invoke({ ...opts, provider: "free", model: choice.model });
+    }
+
+    const governor = choice.provider === "openai" ? this.openaiGovernor : this.governor;
+    return async (opts) => {
+      await governor.acquire();
+      let res: ChatResult | undefined;
+      try {
+        res = await chat({ ...opts, provider: choice.provider, model: choice.model });
+      } finally {
+        governor.release(res?.tokens ?? 0);
+      }
+      return res!;
+    };
+  }
+
+  async setAgentModel(agentId: string, rawModel: string): Promise<{ ok: boolean; reason?: string }> {
+    const id = agentId.trim().toLowerCase();
+    if (!this.registry.agents.has(id)) return { ok: false, reason: `no such chip: ${id}` };
+
+    let value = rawModel.trim();
+    if (value === "kado") {
+      // default
+    } else if (value === "openai") {
+      if (!config.openai.enabled) {
+        return {
+          ok: false,
+          reason: "OpenAI provider is dormant — add OPENAI_API_KEY and OPENAI_MODEL to .env and restart",
+        };
+      }
+    } else if (value.startsWith("free:")) {
+      if (!config.free.enabled) return { ok: false, reason: "free pool is disabled (FREE_ENABLED=0)" };
+      const model = value.slice(5).trim();
+      if (!model) return { ok: false, reason: "missing free model id" };
+      if (!config.free.models.includes(model)) {
+        return { ok: false, reason: `unknown free model: ${model}` };
+      }
+      value = `free:${model}`;
+    } else if (config.free.models.includes(value) && config.free.enabled) {
+      value = `free:${value}`;
+    } else {
+      return { ok: false, reason: `unknown model assignment: ${rawModel}` };
+    }
+
+    this.assignments[id] = value;
+    await writeJsonMap(config.dirs.agentModels, this.assignments);
+    this.emitEvent({ type: "assignments", assignments: this.effectiveAssignments() });
+    this.log("info", `${id} routed to ${this.resolveAssignment(id).label}`, id);
+    return { ok: true };
+  }
+
+  async setSubagentModel(workerId: string, rawModel: string): Promise<{ ok: boolean; reason?: string }> {
+    const id = workerId.trim().toLowerCase();
+    const view = this.subViews.get(id);
+    if (!view || !this.subagents.has(id)) return { ok: false, reason: `no such subagent: ${id}` };
+    if (!config.free.enabled) return { ok: false, reason: "free pool is disabled (FREE_ENABLED=0)" };
+
+    const model = rawModel.trim();
+    if (!model || model.length > 140) return { ok: false, reason: "invalid model id" };
+    if (!config.free.models.includes(model)) return { ok: false, reason: `unknown free model: ${model}` };
+
+    view.model = model;
+    const persisted: Record<string, string> = {};
+    for (const worker of this.subViews.values()) persisted[worker.id] = worker.model;
+    await writeJsonMap(config.dirs.subagentModels, persisted);
+    this.emitEvent({ type: "subagent", subagent: { ...view }, pool: this.freePool.view() });
+    this.log("info", `sub:${id} model set to ${model}`, `sub:${id}`);
+    return { ok: true };
+  }
+
+  /* --------------------------- free subagents --------------------------- */
+
+  private syncSubHub(emit = true): void {
+    const view = this.agents.get("sub");
+    if (!view) return;
+
+    const workers = [...this.subViews.values()];
+    const busy = workers.filter((worker) => worker.state === "busy");
+    const latest = [...workers]
+      .filter((worker) => worker.lastAt)
+      .sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0))[0];
+
+    const patch: Partial<AgentView> = {
+      state: busy.length > 0 ? "busy" : workers.some((worker) => worker.state === "error") ? "error" : "idle",
+      tokens: workers.reduce((sum, worker) => sum + worker.tokens, 0),
+      requests: workers.reduce((sum, worker) => sum + worker.calls, 0),
+      errors: workers.reduce((sum, worker) => sum + worker.errors, 0),
+      task: busy.length > 0 ? `${busy.length} free worker${busy.length > 1 ? "s" : ""} running` : undefined,
+      last: latest?.last,
+    };
+
+    Object.assign(view, patch);
+    if (emit) this.emitEvent({ type: "agent", agent: { ...view } });
+  }
+
+  private emitSubagent(workerId: string, call?: SubagentCall): void {
+    const view = this.subViews.get(workerId);
+    if (!view) return;
+    this.emitEvent({ type: "subagent", subagent: { ...view }, call, pool: this.freePool.view() });
+    this.syncSubHub();
+  }
+
+  /**
+   * Run one worker in the keyless free pool. Visible packets ride
+   * caller → SUB → caller; nothing here touches the Kado PSU.
+   */
+  private async runSubagent(
+    workerId: string,
+    rawTask: string,
+    by: string,
+    caller = "cpu",
+  ): Promise<{ ok: boolean; answer: string; tokens: number; reason?: string }> {
+    const id = workerId.trim().toLowerCase();
+    const worker = this.subagents.get(id);
+    const view = this.subViews.get(id);
+    if (!worker || !view) return { ok: false, answer: "", tokens: 0, reason: `unknown subagent: ${id}` };
+
+    const task = rawTask.trim();
+    if (!task) return { ok: false, answer: "", tokens: 0, reason: "empty subagent task" };
+    if (!config.free.enabled) return { ok: false, answer: "", tokens: 0, reason: "free pool is disabled (FREE_ENABLED=0)" };
+
+    const model = view.model;
+    view.state = "busy";
+    view.task = short(task, 180);
+    this.emitSubagent(id);
+    this.bus.send({ src: caller, dst: "sub", kind: "REQUEST", label: short(`${id}: ${task}`, 32) });
+
+    const started = Date.now();
+    try {
+      const res = await this.freePool.complete({
+        workerId: id,
+        workerName: worker.name,
+        model,
+        system: worker.system,
+        task,
+      });
+      const at = Date.now();
+      view.calls += 1;
+      view.tokens += res.tokens;
+      view.state = "idle";
+      view.task = undefined;
+      view.last = short(res.text, 420);
+      view.actualModel = res.actualModel;
+      view.lastAt = at;
+      view.lastMs = res.ms;
+
+      const call: SubagentCall = {
+        worker: id,
+        workerName: worker.name,
+        model,
+        actualModel: res.actualModel,
+        task: short(task, 400),
+        answer: short(res.text, 1400),
+        ok: true,
+        tokens: res.tokens,
+        ms: res.ms,
+        by,
+        at,
+      };
+
+      this.blackboard.set(`sub:${id}`, short(res.text, 700), `sub:${id}`);
+      this.bus.send({
+        src: "sub",
+        dst: caller,
+        kind: "RESPONSE",
+        label: short(`${id} · ${res.tokens} tok`, 30),
+        tokens: res.tokens,
+      });
+      this.log("info", `sub:${id} (${res.actualModel}) → ${short(res.text, 120)}`, `sub:${id}`);
+      this.emitSubagent(id, call);
+      return { ok: true, answer: res.text, tokens: res.tokens };
+    } catch (error) {
+      const reason = (error as Error).message;
+      const at = Date.now();
+      view.calls += 1;
+      view.errors += 1;
+      view.state = "error";
+      view.task = undefined;
+      view.last = reason;
+      view.lastAt = at;
+      view.lastMs = at - started;
+
+      const call: SubagentCall = {
+        worker: id,
+        workerName: worker.name,
+        model,
+        task: short(task, 400),
+        ok: false,
+        tokens: 0,
+        ms: at - started,
+        by,
+        at,
+        error: reason,
+      };
+
+      this.bus.send({ src: "sub", dst: caller, kind: "INTERRUPT", label: "subagent fault" });
+      this.log("warn", `sub:${id} failed: ${reason}`, `sub:${id}`);
+      this.emitSubagent(id, call);
+      return { ok: false, answer: "", tokens: 0, reason };
+    }
+  }
+
   /* ------------------------------ goal ------------------------------ */
 
   submitGoal(text: string): { ok: boolean; reason?: string } {
@@ -264,7 +619,7 @@ export class Simulation {
     };
 
     this.goal = goal;
-    this.emit({ type: "goal", goal: { ...goal } });
+    this.emitEvent({ type: "goal", goal: { ...goal } });
     this.setBusy(true);
 
     void this.execute(goal)
@@ -304,7 +659,7 @@ export class Simulation {
     for (let round = 1; round <= config.maxRounds; round += 1) {
       goal.round = round;
       goal.status = "running";
-      this.emit({ type: "goal", goal: { ...goal } });
+      this.emitEvent({ type: "goal", goal: { ...goal } });
       this.log("info", `cycle ${round}/${config.maxRounds}`);
 
       const next = await this.plan(round, queue);
@@ -317,7 +672,7 @@ export class Simulation {
       if (verdict.done) {
         goal.status = "done";
         goal.result = verdict.result;
-        this.emit({ type: "goal", goal: { ...goal } });
+        this.emitEvent({ type: "goal", goal: { ...goal } });
         this.bus.send({ src: "cpu", dst: "nic", kind: "RESPONSE", label: "result out" });
         this.log("info", `goal complete: ${short(verdict.result, 150)}`);
         return;
@@ -328,14 +683,14 @@ export class Simulation {
     goal.result =
       this.blackboard.notes().slice(-1)[0] ??
       "Cycle budget exhausted before the board reached consensus.";
-    this.emit({ type: "goal", goal: { ...goal } });
+    this.emitEvent({ type: "goal", goal: { ...goal } });
     this.log("warn", "cycle budget exhausted — reporting partial result");
   }
 
   private fail(goal: GoalView, error: unknown): void {
     goal.status = "error";
     goal.error = (error as Error).message;
-    this.emit({ type: "goal", goal: { ...goal } });
+    this.emitEvent({ type: "goal", goal: { ...goal } });
 
     if (error instanceof BudgetError) {
       this.log("warn", `PSU refused work: ${error.message}`);
@@ -361,6 +716,7 @@ export class Simulation {
       .join("\n");
 
     const res = await this.call({
+      agent: "bios",
       purpose: "bios",
       system: bios.system,
       user: `OPERATOR GOAL\n${goal.text}\n\nBOARD ROSTER\n${roster}\n\nReturn the task graph as JSON.`,
@@ -402,6 +758,7 @@ export class Simulation {
     this.setAgent("cpu", { state: "busy", task: `cycle ${round} planning` });
 
     const res = await this.call({
+      agent: "cpu",
       purpose: "plan",
       system: cpu.system,
       user: [
@@ -450,6 +807,7 @@ export class Simulation {
     this.setAgent("cpu", { state: "busy", task: `cycle ${round} synthesis` });
 
     const res = await this.call({
+      agent: "cpu",
       purpose: "synth",
       system: cpu.system,
       user: [
@@ -479,38 +837,35 @@ export class Simulation {
   /** Live board telemetry prepended to a chip's blackboard slice. */
   private contextSlice(limit: number): string {
     const rail = this.governor.view();
+    const pool = this.freePool.view();
     return [
-      `TELEMETRY (live): psu rail ${rail.status} · ${rail.rpm}/${rail.limitRpm} rpm · ${rail.active}/${rail.limitActive} active · ${rail.requestsToday}/${rail.requestBudget} requests today · ${rail.tokensToday}/${rail.tokenBudget} tokens today · tick ${this.tick}`,
+      `TELEMETRY (live): psu rail ${rail.status} · ${rail.rpm}/${rail.limitRpm} rpm · ${rail.active}/${rail.limitActive} active · ${rail.requestsToday}/${rail.requestBudget} requests today · ${rail.tokensToday}/${rail.tokenBudget} tokens today · free pool ${pool.requestsHour}/${pool.limitHour} this hour · tick ${this.tick}`,
+      `BOARD: free PCIe lane${this.board.freeSlots.length === 1 ? "" : "s"} ${this.board.freeSlots.join(", ") || "none"} · peripherals ${this.board.peripherals.map((p) => `${p.id}@${p.slot}`).join(", ") || "none"} · NVMe archive ${this.archive.view().total} entries`,
       "BLACKBOARD:",
       this.blackboard.digest(limit),
     ].join("\n");
   }
 
   private async call(opts: {
+    agent: string;
     purpose: "bios" | "plan" | "synth";
     system: string;
     user: string;
     meta: Record<string, any>;
     maxTokens: number;
-  }) {
-    await this.governor.acquire();
-    let res;
-    try {
-      res = await chat({
-        purpose: opts.purpose,
-        json: true,
-        maxTokens: opts.maxTokens,
-        temperature: 0.4,
-        messages: [
-          { role: "system", content: opts.system },
-          { role: "user", content: opts.user },
-        ],
-        meta: opts.meta,
-      });
-    } finally {
-      this.governor.release(res?.tokens ?? 0);
-    }
-    return res!;
+  }): Promise<ChatResult> {
+    const invoke = this.invokerFor(opts.agent);
+    return invoke({
+      purpose: opts.purpose,
+      json: true,
+      maxTokens: opts.maxTokens,
+      temperature: 0.4,
+      messages: [
+        { role: "system", content: opts.system },
+        { role: "user", content: opts.user },
+      ],
+      meta: opts.meta,
+    });
   }
 
   /* --------------------------- dispatch --------------------------- */
@@ -533,7 +888,7 @@ export class Simulation {
         manifest,
         brief: item.brief,
         context: this.contextSlice(1600),
-        governor: this.governor,
+        invoke: this.invokerFor(item.agent),
         tools: this.toolContext(item.agent),
       });
 
@@ -591,7 +946,7 @@ export class Simulation {
   extend(): { ok: boolean; reason?: string } {
     if (this.busy) return { ok: false, reason: "bus busy — wait for the current run" };
     if (this.board.freeSlots.length === 0) {
-      return { ok: false, reason: "no free PCIe slots — roll the board back first" };
+      return { ok: false, reason: "no free PCIe slot — roll the board back first" };
     }
 
     const nic = this.registry.agents.get("nic");
@@ -609,7 +964,7 @@ export class Simulation {
           manifest: nic,
           brief: EXTEND_BRIEF,
           context: this.contextSlice(1200),
-          governor: this.governor,
+          invoke: this.invokerFor("nic"),
           tools: this.toolContext("nic"),
           forceTool: "write_peripheral",
         });
@@ -649,9 +1004,10 @@ export class Simulation {
   }
 
   /**
-   * Operator → chip. Click a chip, ask it something directly: the request
-   * enters through the NIC, the chip lights up, and its tool loop runs with
-   * the same budget, blackboard and peer channels as any dispatched unit.
+   * Operator → chip (or sub:<worker>). Click a chip, ask it something directly:
+   * the request enters through the NIC, the chip lights up, and its tool loop
+   * runs with the same budget, blackboard and peer channels as any dispatched
+   * unit. Asking sub:<worker> runs one keyless free model directly.
    */
   async ask(
     target: string,
@@ -662,6 +1018,29 @@ export class Simulation {
     if (!text) return { ok: false, reason: "empty question" };
     if (!this.booted) return { ok: false, reason: "board is still booting" };
     if (this.busy) return { ok: false, reason: "bus busy — wait for the current run" };
+
+    if (id === "sub") {
+      return { ok: false, reason: "pick a worker — ask sub:<worker> (e.g. sub:scout)" };
+    }
+
+    if (id.startsWith("sub:")) {
+      const worker = id.slice(4).trim();
+      if (!this.subViews.has(worker)) {
+        return { ok: false, reason: `no such subagent: ${worker} — roster: ${[...this.subViews.keys()].join(", ")}` };
+      }
+      if (!config.free.enabled) return { ok: false, reason: "free pool is disabled (FREE_ENABLED=0)" };
+
+      this.setBusy(true);
+      this.log("bus", `operator → sub:${worker}: ${short(text, 110)}`, `sub:${worker}`);
+      try {
+        const result = await this.runSubagent(worker, text, "operator", "nic");
+        return result.ok
+          ? { ok: true, answer: result.answer, tokens: result.tokens }
+          : { ok: false, reason: result.reason };
+      } finally {
+        this.setBusy(false);
+      }
+    }
 
     const manifest = this.registry.agents.get(id);
     if (!manifest) return { ok: false, reason: `no such chip: ${id}` };
@@ -677,7 +1056,7 @@ export class Simulation {
         manifest,
         brief: text,
         context: this.contextSlice(1800),
-        governor: this.governor,
+        invoke: this.invokerFor(id),
         tools: this.toolContext(id),
       });
 
@@ -755,7 +1134,7 @@ export class Simulation {
             manifest,
             brief: question,
             context: this.contextSlice(1200),
-            governor: this.governor,
+            invoke: this.invokerFor(target),
             tools: this.toolContext(target, depth + 1),
             depth: depth + 1,
           });
@@ -801,6 +1180,16 @@ export class Simulation {
         }
       },
 
+      delegate: async (worker, task) => {
+        if (depth > 0) return "rejected: a peer answering at depth cannot delegate";
+        const id = worker.trim().toLowerCase();
+        if (!this.subViews.has(id)) {
+          return `rejected: unknown subagent "${worker}". Roster: ${[...this.subViews.keys()].join(", ")}`;
+        }
+        const result = await this.runSubagent(id, task, agentId, agentId);
+        return result.ok ? result.answer : `subagent error: ${result.reason}`;
+      },
+
       writePeripheral: async (input) => {
         const slot = this.board.freeSlots[0];
         if (!slot) throw new Error("no free PCIe slot");
@@ -835,10 +1224,16 @@ export class Simulation {
   reset(): void {
     this.blackboard.clear();
     this.goal = null;
-    this.emit({ type: "goal", goal: null });
-    for (const id of this.agents.keys()) {
+    this.emitEvent({ type: "goal", goal: null });
+    for (const id of this.registry.agents.keys()) {
       this.setAgent(id, { state: "idle", task: undefined, last: undefined });
     }
+    for (const [id, view] of this.subViews) {
+      view.state = "idle";
+      view.task = undefined;
+      this.emitEvent({ type: "subagent", subagent: { ...view }, pool: this.freePool.view() });
+    }
+    this.syncSubHub();
     this.log("warn", "board reset — blackboard cleared");
   }
 
@@ -848,7 +1243,7 @@ export class Simulation {
     const view = this.agents.get(id);
     if (!view) return;
     Object.assign(view, patch);
-    this.emit({ type: "agent", agent: { ...view } });
+    this.emitEvent({ type: "agent", agent: { ...view } });
   }
 
   private log(level: LogLevel, text: string, agent?: string): void {
@@ -856,6 +1251,6 @@ export class Simulation {
     const entry: LogEntry = { id: this.logSeq, at: Date.now(), level, text, agent };
     this.logs.push(entry);
     if (this.logs.length > 400) this.logs.shift();
-    this.emit({ type: "log", entry });
+    this.emitEvent({ type: "log", entry });
   }
 }

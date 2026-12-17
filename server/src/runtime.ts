@@ -1,5 +1,4 @@
-import { chat } from "./llm.ts";
-import type { Governor } from "./governor.ts";
+import type { ChatOptions, ChatResult } from "./llm.ts";
 import type { AgentManifest } from "./registry.ts";
 import { runTool, toolsFor, type ToolContext } from "./tools.ts";
 
@@ -9,6 +8,9 @@ export interface TaskResult {
   toolRuns: string[];
   ms: number;
 }
+
+/** Metering + provider wrapper for one chip's turns (Kado PSU, OpenAI, or free pool). */
+export type ChatInvoker = (opts: ChatOptions) => Promise<ChatResult>;
 
 const MAX_STEPS = 3;
 
@@ -20,7 +22,7 @@ export async function runTask(opts: {
   manifest: AgentManifest;
   brief: string;
   context: string;
-  governor: Governor;
+  invoke: ChatInvoker;
   tools: ToolContext;
   forceTool?: string;
   /** 0 = dispatched by CPU, 1 = answering a peer. Peers cannot recurse further. */
@@ -44,43 +46,36 @@ export async function runTask(opts: {
     },
   ];
 
-  const definitions = toolsFor(opts.manifest.tools).filter((definition) =>
-    depth > 0 ? definition.function.name !== "ask_agent" : true,
-  );
+  const definitions = toolsFor(opts.manifest.tools).filter((definition) => {
+    const name = definition.function.name;
+    if (depth > 0 && (name === "ask_agent" || name === "delegate")) return false;
+    return true;
+  });
   let text = "";
   let tokens = 0;
   let fabricated = false;
   const toolRuns: string[] = [];
 
   for (let step = 0; step < MAX_STEPS; step += 1) {
-    await opts.governor.acquire();
-
-    let result;
-    try {
-      result = await chat({
-        purpose: "work",
-        messages,
+    const result = await opts.invoke({
+      purpose: "work",
+      messages,
+      tools: definitions,
+      maxTokens: 700,
+      temperature: 0.5,
+      web: opts.manifest.web,
+      toolChoice: step === 0 ? opts.forceTool : undefined,
+      meta: {
+        agent: opts.manifest.id,
+        agentName: opts.manifest.name,
+        brief: opts.brief,
         tools: definitions,
-        maxTokens: 700,
-        temperature: 0.5,
-        web: opts.manifest.web,
-        toolChoice: step === 0 ? opts.forceTool : undefined,
-        meta: {
-          agent: opts.manifest.id,
-          agentName: opts.manifest.name,
-          brief: opts.brief,
-          tools: definitions,
-          forceTool: step === 0 ? opts.forceTool : undefined,
-          step,
-          seed: opts.brief,
-        },
-      });
-    } catch (error) {
-      opts.governor.release(0);
-      throw error;
-    }
+        forceTool: step === 0 ? opts.forceTool : undefined,
+        step,
+        seed: opts.brief,
+      },
+    });
 
-    opts.governor.release(result.tokens);
     tokens += result.tokens;
     if (result.text.trim()) text = result.text.trim();
 
