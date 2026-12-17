@@ -1,22 +1,33 @@
 # CadoBoard
 
-A local visual motherboard where every chip is an AI agent, and every message between them is a visible packet on a copper trace.
+**A local visual motherboard where every chip is an AI agent, and every message between them is a visible packet on a copper trace.**
 
-You give the board a goal. The **BIOS** decomposes it into a task graph. **CPU0** dispatches units of work across the **bus**. **RAM** keeps the blackboard. **GPU**, **NIC**, **CHIPSET**, **PSU** and **CLOCK** each do one narrow job with only a slice of context. **PSU** rations the Kado inference budget. The **SUB** hub dispatches small off-budget tasks to a pool of keyless free models. And when the board needs a capability it doesn't have, the **NIC fabricates a new peripheral**, hot-plugs it into the free PCIe lane, and the board literally grows a new chip — with one-click rollback if it misbehaves.
+![Node 22+](https://img.shields.io/badge/node-22%2B-5FA04E?logo=node.js&logoColor=white)
+![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178C6?logo=typescript&logoColor=white)
+![React + Vite](https://img.shields.io/badge/UI-React%20%2B%20Vite-61DAFB?logo=react&logoColor=black)
+![Local first](https://img.shields.io/badge/local--first-history%20stays%20on%20this%20PC-5EF2C0)
 
-Everything meaningful the board does is appended to the **NVMe archive** on **PCIE-1** (`archive/events.jsonl`), which survives restarts and has its own browsable page.
+You give the board a goal or ask it a question in **Board Chat**. The **BIOS** decomposes it into a task graph. **CPU0** dispatches units of work across the **bus**. **RAM** keeps the blackboard. **GPU**, **NIC**, **CHIPSET**, **PSU** and **CLOCK** each do one narrow job with only a slice of context. **PSU** rations the Kado inference budget. The **SUB** hub dispatches small off-budget tasks to a pool of keyless free models. And when the board needs a capability it doesn't have, the **NIC fabricates a new peripheral**, hot-plugs it into the free PCIe lane, and the board literally grows a new chip — with one-click rollback if it misbehaves.
 
-Built for Kado (`https://api.kado.so/v1`, model `kado`, which serves `Kado Standard · DeepSeek-V4.1-Flash-1017`).
+Everything meaningful the board does is appended to the **NVMe archive** on **PCIE-1** (`archive/events.jsonl`), which survives restarts and has its own browsable page. Board Chat conversations are remembered locally too, in `archive/chats.jsonl`.
+
+Built for **Kado** (`https://api.kado.so/v1`, model `kado`, which serves `Kado Standard · DeepSeek-V4.1-Flash-1017`).
+
+---
 
 ## Quick start
 
+**Requirements:** Node.js 20+ (22 LTS recommended) and npm.
+
 ```bash
+git clone <your-repo-url> cadoboard
+cd cadoboard
 npm install
 cp .env.example .env        # then paste your key into KADO_API_KEY
 npm run dev                 # server :8787 + UI :5173
 ```
 
-Open http://localhost:5173.
+Open **http://localhost:5173**.
 
 Single-port / production mode:
 
@@ -25,45 +36,92 @@ npm run build
 npm start                   # serves the built UI on http://127.0.0.1:8787
 ```
 
-**No key? It still runs.** Without `KADO_API_KEY` the board boots in *dry mode*: every agent call — including the free pool — is answered locally by a believable stand-in, so the whole pipeline, animations, self-extension, archive and rollback are fully demoable with no network.
+**No key? It still runs.** Without `KADO_API_KEY` the board boots in *dry mode*: every agent call — including the free pool and Board Chat — is answered locally by a believable stand-in, so the whole pipeline, animations, chat history, archive and rollback are fully demoable with no network.
 
-### Environment
+### Scripts
 
-| Variable | Default | Notes |
-|---|---|---|
-| `KADO_API_KEY` | — | Read by the local server only. Never shipped to the browser. |
-| `KADO_BASE_URL` | `https://api.kado.so/v1` | Primary gateway. |
-| `KADO_MODEL` | `kado` | `kado` resolves to DeepSeek-V4.1-Flash-1017 on Kado Standard. |
-| `INSTALL_ID` | `cadoboard-local` | Opaque per-user `safety_identifier` Kado asks for. No PII. |
-| `PORT` | `8787` | Server port. |
-| `DRY_MODE` | `0` | `1` forces local stand-ins for every provider. |
-| `FREE_ENABLED` | `1` | Keyless free subagent pool via Kilo AI Gateway. `0` turns it off. |
-| `FREE_BASE_URL` | `https://ai-gateway.kilo.ai/api/v1` | Anonymous free-model endpoint. |
-| `FREE_LIMIT_HOUR` / `FREE_ACTIVE` | `150` / `3` | App-side hourly request cap and concurrency cap. |
-| `FREE_MAX_TOKENS` / `FREE_TIMEOUT_MS` | `520` / `45000` | Per-call token cap and timeout. |
-| `FREE_EXTRA_MODELS` | — | Comma-separated extra free model ids to add to the roster. |
-| `KILO_API_KEY` | — | Optional, only for your own Kilo account. |
-| `OPENAI_API_KEY`, `OPENAI_MODEL` | — | Optional secondary provider. Dormant until both are set. |
-| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | |
-| `OPENAI_CHIPS` | — | Comma-separated chip ids routed to OpenAI by default. |
-| `OPENAI_RPM`, `OPENAI_ACTIVE`, `OPENAI_DAILY_REQUESTS`, `OPENAI_DAILY_TOKENS` | `30`, `3`, `500`, `2,000,000` | OpenAI's own meter, separate from Kado's PSU. |
+| Command | What it does |
+|---|---|
+| `npm run dev` | Run the Fastify server (`:8787`) and Vite dev server (`:5173`) together. |
+| `npm run dev:server` / `npm run dev:web` | Run just one side. |
+| `npm run build` | Build the production UI into `web/dist`. |
+| `npm start` | Serve API + WebSocket + built UI from `http://127.0.0.1:8787`. |
+| `npm run typecheck` | Strict TypeScript check for server and web. |
 
-## Using the board
+---
 
-- **Goal bar** — type a goal, hit `RUN`. BIOS turns it into 2–4 tasks; the CPU then runs up to 4 cycles of *plan → dispatch → synthesise* until it reports done or the budget runs out. When the run ends, a result popup opens with the answer and a shortcut to the archived run.
-- **Click any chip** → a **dossier popup** plus the synced **INSPECTOR**: role, live state, current task, last result, tokens, requests, faults, pins on RAM, recent bus traffic, model routing and an `ASK` box. The active goal and final answer sit above the chip card.
-- **SUB hub** — click the SUB chip (or select it) to open the **Subagent Bay**: ten keyless free workers, their states, last results, live counters, per-worker model picker and per-worker ask boxes. Each call leaves `caller → SUB → caller` packets on the board.
-- **PCIE-1 NVMe card** — click the storage card (or the topbar `NVMe` button) to open the **Cado Archive** page (`#/pcie-1`): persisted-entry counters, disk size, last write, type filters, full-text search, a clickable list of goal runs (click a run to isolate everything recorded while it ran), newest-first entries with expandable JSON.
-- **PSU / topbar power** — click the PSU meter to open **Power & Routing**: Kado PSU meters, free-pool meters, OpenAI status, and a per-chip model routing table.
+## What's on the board
+
+### Board Chat — one prompt, the whole board answers
+
+Click **CHAT** in the top bar (the badge counts saved conversations) to open the Board Chat popup.
+
+- **Chat-style layout** — conversation history on the left, the active thread on the right, composer pinned at the bottom. `Enter` sends, `Shift+Enter` adds a new line.
+- **One clean answer** — your prompt enters as a goal and runs the whole pipeline: BIOS breaks it down, CPU0 plans and dispatches at most two units per cycle, chips work, CPU0 synthesises a single answer. The thread stays clean; the bus traffic stays on the board.
+- **Live progress** — while the board works, a pending bubble shows the current phase, cycle, active chips and elapsed seconds.
+- **Follow-ups remember context** — each new message hands the recent conversation (up to 10 messages / 5,000 characters) to BIOS and pins it on the blackboard as `chat:history`, so "multiply that by 3" refers to the answer before it.
+- **Remembered locally** — conversations are appended to `archive/chats.jsonl` (survives restarts, replayed on boot). Each message is also recorded in the NVMe archive as a `chat` entry.
+- **Structured replies** — answered/failed pill, cycle count, tokens, elapsed time, model label, `copy`, and `open run ↗` to jump to the archive.
+- **No double popup** — chat runs do not trigger the standalone goal-complete popup; the answer already lands in the thread. A new chat or follow-up waits while the board is busy with another run.
+- **Keyboard-friendly** — `Esc` closes the popup, the composer keeps focus, and a new chat offers starter suggestions.
+- **API** — `POST /api/chat` with `{ "conversationId"?: "chat_…", "message": "…" }`; `GET /api/chats` returns saved conversations and any active run. If `conversationId` is omitted, a new conversation starts.
+
+### Goal bar and mission control
+
+- **Goal bar** — type a goal in the top bar and hit `RUN`. BIOS turns it into 2–4 tasks; CPU0 runs up to 4 cycles of *plan → dispatch → synthesise* until it reports done or the budget runs out. When a standalone goal finishes, a result popup opens with the answer and a shortcut to the archived run.
+- **Click any chip** — opens its **dossier popup** and syncs the side **INSPECTOR**: role, live state, current task, last result, tokens, requests, faults, pins on RAM, recent bus traffic, model routing and an `ASK` box.
 - **CONSOLE** — every bus event, agent report, task graph and fault, colour-coded. Blue lines are bus broadcasts.
 - **BOARD STATE** — NVMe archive shortcut, free PCIe lanes, fabricated peripherals, and the workspace snapshot list with per-snapshot `REVERT`.
 - **CACHE (RAM)** — the blackboard is the board's cache of recent data. Selecting **RAM** shows what every chip has pinned, with author and timestamp.
 - **ASK \<chip\>** — ask any chip directly from its dossier or the inspector. The request enters through the NIC, the chip lights up, runs its own tool loop with the same budget and blackboard, and streams packets while it works. Answered chips can ask peers in turn. `POST /api/ask` also accepts `{ "agent": "sub:scout", "question": "…" }` to run one free worker directly.
-- **Agents ask each other** — RAM, GPU, CHIPSET, PSU, CLOCK and NIC can call `ask_agent` mid-task: a visible `REQUEST` packet goes out, the peer lights up and answers, and a `RESPONSE` packet comes back. Peer questions cannot recurse further than one hop. RAM, GPU, CHIPSET, NIC, PSU and CLOCK can also call `delegate` to hand a small self-contained task to a free subagent worker (`scout`, `summarizer`, `toolsmith`, `critic`, `planner`, `drafter`, `reasoner`, `coder`, `generalist`, `router`).
-- **Model routing** — every chip's dossier, the inspector and the Power modal carry a model picker: `Kado` (default), `OpenAI` (only when configured), or any free-pool model (`free:<model>`). Overrides persist to `workspace/agent-models.json` and apply from that chip's next call; free-pool rooms never consume Kado's daily budget. Subagent worker model choices persist to `workspace/subagent-models.json`.
-- **Live web lookup** — the NIC is marked `"web": true` in [`agents/nic.json`](agents/nic.json), which switches Kado's built-in web search on for its turns (`x-kado-web-search: on`). It can research current facts and public pages; it cannot log in to private sites like Facebook, and its prompt tells it to say so rather than fake results.
+- **Model routing** — every chip's dossier, the inspector and the Power popup carry a model picker: `Kado` (default), `OpenAI` (only when configured), or any free-pool model (`free:<model>`). Overrides persist to `workspace/agent-models.json` and apply from that chip's next call; free-pool models never consume Kado's daily budget. Worker model choices persist to `workspace/subagent-models.json`.
 - **GROW BOARD** — dispatches the NIC to fabricate one new peripheral with a forced `write_peripheral` tool call. It snapshots the workspace, writes `workspace/peripherals/<id>.json`, re-enumerates the bus, and the chip appears in the free lane (PCIE-2). Roll one back to grow again.
-- **RESET** — clears the blackboard and the active goal.
+- **RESET** — clears the blackboard and active goal. Chat history is kept.
+
+### SUB hub — keyless free subagents
+
+Click the **SUB** chip to open the **Subagent Bay**: ten keyless free workers, their states, last results, live counters, per-worker model picker and per-worker ask boxes. Each call leaves `caller → SUB → caller` packets on the board. Agents can also hand small tasks to workers mid-run with the `delegate` tool (RAM, GPU, CHIPSET, NIC, PSU and CLOCK), and the operator can run one directly with `sub:<worker>`.
+
+| Worker | Default free model |
+|---|---|
+| `scout` | `upstage/solar-mini-4-5-free` |
+| `summarizer` | `nvidia/nemotron-3.5-lightning:free` |
+| `toolsmith` | `scaledown/toolcall-fast:free` |
+| `critic` | `nvidia/nemotron-3-ultra-550b-a55b:free` |
+| `planner` | `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` |
+| `drafter` | `z-ai/glm-5.3:free` |
+| `reasoner` | `recursive/flint-v1.1:free` |
+| `coder` | `stealth/glyph-cluster` |
+| `generalist` | `nvidia/nemotron-3.5-super-vl:free` |
+| `router` | `kilo-auto/free` (plus `openrouter/free` selectable) |
+
+The pool uses anonymous access to **Kilo AI Gateway** (`https://ai-gateway.kilo.ai/api/v1`) — 11 free model ids in the roster, no key or signup. The public endpoint allows roughly 200 requests/hour/IP; the board caps itself at 150/hour and 3 in flight, ignores `response_format`, and retries once on `kilo-auto/free` if a specific model errors. Free models may log or train on prompts: the board only sends a worker's own system prompt plus the small task, strips key-like strings with `redactSecrets`, and shows a warning in the UI. Don't paste secrets into a free worker. Set `FREE_ENABLED=0` to disable the pool.
+
+### PCIE-1 NVMe archive
+
+Click the **PCIE-1 storage card** on the board (or the topbar `NVMe` button) to open the **Cado Archive** page at `#/pcie-1`:
+
+- Persisted entry count, disk size, last write, in-memory tail, and counts by type.
+- Filter chips by type: `RUNS`, `LOGS`, `PACKETS`, `SUBAGENTS`, `CHATS`, `CACHE`, `AGENTS`, `BOARD`.
+- Full-text search across archived payloads.
+- Goal runs sidebar — click a run to isolate every log, packet, subagent call and chat message recorded between its start and finish.
+- Newest-first entries with expandable JSON, paging, and manual refresh.
+
+Every log line, goal state, packet, completed subagent call, chat message, cache snapshot, agent state change and board change is appended as JSONL to `archive/events.jsonl` and replayed into a 6,000-entry in-memory tail on boot.
+
+### Power & Routing popup
+
+Click the **PSU meter** in the top bar to open **Power & Routing**: Kado PSU gauges, free-pool gauges, OpenAI status, archive sink info, and a per-chip model routing table.
+
+### Live web lookup
+
+The NIC is marked `"web": true` in [`agents/nic.json`](agents/nic.json), which switches Kado's built-in web search on for its turns (`x-kado-web-search: on`). It can research current facts and public pages. It cannot log in to private sites like Facebook, and its prompt tells it to say so rather than fake results.
+
+### Agents asking each other
+
+RAM, GPU, CHIPSET, PSU, CLOCK and NIC can call `ask_agent` mid-task: a visible `REQUEST` packet goes out, the peer lights up and answers, and a `RESPONSE` packet comes back. Peer questions cannot recurse further than one hop. The same chips can call `delegate` to hand a small self-contained task to a free subagent worker.
+
+---
 
 ## The roster
 
@@ -81,75 +139,175 @@ npm start                   # serves the built UI on http://127.0.0.1:8787
 
 Agent prompts live in [`agents/`](agents) as plain JSON — edit a prompt, restart, done. Fabricated peripherals are written to `workspace/peripherals/` in the same format and loaded by the same registry. Free worker manifests live in [`subagents/`](subagents).
 
-### Free subagent roster (keyless, verified with real tool calls)
-
-| Worker | Default free model |
-|---|---|
-| `scout` | `upstage/solar-mini-4-5-free` |
-| `summarizer` | `nvidia/nemotron-3.5-lightning:free` |
-| `toolsmith` | `scaledown/toolcall-fast:free` |
-| `critic` | `nvidia/nemotron-3-ultra-550b-a55b:free` |
-| `planner` | `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` |
-| `drafter` | `z-ai/glm-5.3:free` |
-| `reasoner` | `recursive/flint-v1.1:free` |
-| `coder` | `stealth/glyph-cluster` |
-| `generalist` | `nvidia/nemotron-3.5-super-vl:free` |
-| `router` | `kilo-auto/free` (plus `openrouter/free` selectable) |
-
-The pool is a public, best-effort endpoint (~200 req/hour/IP; the board caps itself at 150/hour and 3 in flight, and retries once on `kilo-auto/free` if a specific model errors). Free models may log or train on prompts: the board only sends a worker's own system prompt plus the small task, strips key-like strings with `redactSecrets`, and shows a warning in the UI. Don't paste secrets into a free worker.
+---
 
 ## How it works
 
+### Request flow
+
 ```
-server/
-  src/index.ts         Fastify + WebSocket, REST, static UI, SPA fallback
-  src/orchestrator.ts  Simulation: clock, goal loop (decompose → plan → dispatch → synthesise),
-                       subagent hub, model routing, self-extension, watchdog, revert
-  src/archive.ts       NVMe ArchiveStore: append-only archive/events.jsonl + tail query
-  src/freepool.ts      FreePool: keyless worker calls, hourly/concurrency caps, redaction
-  src/runtime.ts       runTask(): narrow context + tool loop for one chip (ChatInvoker)
-  src/llm.ts           Provider-aware OpenAI-compatible client + dry-mode stand-in
-  src/governor.ts      Metered rail: sliding-window RPM, concurrency, daily budgets
-  src/bus.ts           packets with latency; every packet is emitted to the UI and archive
-  src/blackboard.ts    RAM: shared key/value store + bounded digest for context slices
-  src/registry.ts      loads agents/*.json, subagents/*.json + workspace/peripherals/*.json
-  src/workspace.ts     allowlisted writes under workspace/, content snapshots, revert
-  src/tools.ts         tool definitions + executor (incl. delegate)
-  src/runlog.ts        every broadcast event appended to runs/<session>.jsonl
-
-web/
-  src/board/layout.ts    1600×900 board geometry, orthogonal trace routing
-  src/board/Board.tsx    SVG motherboard: socket, DIMMs, chipset, ATX header, GPU, NIC, SUB hub, NVMe card, PCIe slot
-  src/board/Packets.tsx  canvas particle layer: glowing packets ride the same routes as the traces
-  src/components/        Modal, ModelSelect, SubagentBay, PsuMeter, CacheList
-  src/panels/            Inspector, DetailModals (Agent dossier, Power, Goal), ArchivePage, Console, BoardPanel
-  src/lib/useBoard.ts    WebSocket client + event reducer
-
-shared/types.ts        wire types used by both sides
-subagents/*.json       keyless free worker manifests
-archive/events.jsonl   persisted local archive (gitignored, replayed on boot)
+Board Chat prompt / Goal bar
+          │
+          ▼
+   NIC ──REQUEST──▶ CPU0 ──▶ BIOS        decompose into 2–4 named tasks
+                                 │          (Board Chat also passes chat:history)
+                                 ▼
+                          ┌── CPU0 plan ──┐         up to 4 cycles
+                          │  picks ≤2     │
+                          ▼               ▼
+                    chips on the bus   RAM blackboard pins results
+                    (tools, ask_agent, delegate → SUB free pool)
+                          │
+                          ▼
+                    CPU0 synthesis ──▶ done? ──▶ goal.result
+                          │ no
+                          └──────── next cycle
 ```
 
-**One brain, many hands.** Kado's managed free tier publishes 60 RPM, 5 concurrent, 1,000 requests and 2M effective tokens per UTC day. The PSU governor keeps a safety margin: 55 RPM, 5 concurrent, 1,000 requests/day and 1,950,000 tokens/day, and surfaces the rail state in the header. Each cycle costs one CPU plan call, at most two narrow worker calls, and one CPU synthesis call. When the rail sags, the board waits instead of dying. Free-pool worker calls and OpenAI-routed chips run on their own separate meters and never touch the Kado PSU.
+**One brain, many hands.** Kado's managed free tier publishes 60 RPM, 5 concurrent, 1,000 requests and 2M effective tokens per UTC day. The PSU governor keeps a safety margin: **55 RPM, 5 concurrent, 1,000 requests/day and 1,950,000 tokens/day**, and surfaces the rail state in the header. Each cycle costs one CPU plan call, at most two narrow worker calls, and one CPU synthesis call. When the rail sags, the board waits instead of dying. Free-pool worker calls and OpenAI-routed chips run on their own separate meters and never touch the Kado PSU.
 
 **Strict JSON where it matters.** BIOS, plan and synthesis calls ask for `response_format: json_object` on Kado/OpenAI (the free pool ignores that field and replies are still parsed tolerantly). `x-kado-web-search: off` keeps worker turns deterministic on Kado; only Kado receives Kado-specific headers.
 
-**Persistent NVMe archive.** Every log line, goal state, packet, completed subagent call, cache snapshot, agent state change and board change is appended synchronously (queued) as JSONL to `archive/events.jsonl` and replayed into a 6,000-entry in-memory tail on boot. The PCIE-1 card and archive page show total persisted entries, byte size, type counts, runs, search and expandable payloads. Per-chip model routing and per-worker model choices persist to `workspace/agent-models.json` and `workspace/subagent-models.json`.
+**Self-extension, auto-applied with rollback.** Agents may only write under `workspace/peripherals/` (the path is constructed server-side; the model only supplies name, role and brief). Every write is preceded by a snapshot of `workspace/`. A registry failure is counted; three consecutive manifest failures trip the watchdog, which restores the latest snapshot and re-enumerates. Any snapshot can also be reverted by hand from **BOARD STATE**.
 
-**Self-extension, auto-applied with rollback.** Agents may only write under `workspace/peripherals/` (path is constructed server-side; the model only supplies name, role and brief). Every write is preceded by a snapshot of `workspace/`. A registry failure is counted; three consecutive manifest failures trip the watchdog, which restores the latest snapshot and re-enumerates. Any snapshot can also be reverted by hand from **BOARD STATE**.
+### Repository layout
 
-## Limits & notes
+```
+cadoboard/
+├─ agents/                 chip manifests (bios, cpu, ram, gpu, chipset, nic, psu, clock)
+├─ subagents/              10 keyless free worker manifests
+├─ shared/
+│  └─ types.ts             wire types shared by server and web
+├─ server/src/
+│  ├─ index.ts             Fastify + WebSocket, REST routes, static UI, SPA fallback
+│  ├─ orchestrator.ts      simulation: goal loop, chat, subagent hub, routing, extension, archive
+│  ├─ chatstore.ts         append-only local chat history (archive/chats.jsonl)
+│  ├─ archive.ts           NVMe ArchiveStore: archive/events.jsonl + tail query
+│  ├─ freepool.ts          keyless Kilo free-model calls, hourly/concurrency caps, redaction
+│  ├─ runtime.ts           runTask(): narrow context + tool loop for one chip
+│  ├─ llm.ts               provider-aware OpenAI-compatible client + dry-mode stand-in
+│  ├─ governor.ts          metered rail: sliding-window RPM, concurrency, daily budgets
+│  ├─ bus.ts               packets with latency; every packet is emitted and archived
+│  ├─ blackboard.ts        RAM: shared key/value store + bounded digest for context slices
+│  ├─ registry.ts          loads agents/, subagents/ and workspace/peripherals/
+│  ├─ workspace.ts         allowlisted writes, content snapshots, revert
+│  ├─ tools.ts             tool definitions + executor (incl. ask_agent, delegate)
+│  └─ runlog.ts            every broadcast event appended to runs/<session>.jsonl
+├─ web/src/
+│  ├─ App.tsx              shell, hash routing, popups, topbar, chat state
+│  ├─ board/               SVG motherboard, layout geometry, packet canvas
+│  ├─ components/          ChatModal, SubagentBay, Modal, ModelSelect, PsuMeter, CacheList
+│  ├─ panels/              Inspector, DetailModals, ArchivePage, Console, BoardPanel
+│  ├─ lib/useBoard.ts      WebSocket client + event reducer
+│  └─ styles.css           the whole look
+├─ .env.example            every supported variable, documented
+└─ README.md
+```
 
-- **REST:** `GET /api/state`, `POST /api/goal`, `POST /api/ask`, `POST /api/extend`, `POST /api/revert`, `POST /api/reset`, `GET /api/archive?limit&offset&type&q&from&to`, `POST /api/agent-model`, `POST /api/subagent-model`.
-- Kado's daily counters reset at UTC midnight; restarting the server resets them too (in memory). The archive in `archive/` is the durable record of everything else; `runs/*.jsonl` remains a per-session broadcast log.
-- `runs/`, `archive/`, `workspace/.snapshots/`, `workspace/agent-models.json` and `workspace/subagent-models.json` are gitignored. `.env` is gitignored and never committed.
-- The gateway keys never reach the browser: the UI only talks to the local server's `/api` and `/ws`. Free-subagent prompts are redacted of key-like strings and carry no blackboard/secrets by default.
-- OpenAI secondary routing is wired but dormant until `OPENAI_API_KEY` + `OPENAI_MODEL` are set. OpenAI's API is not included with a ChatGPT login/subscription.
-- Experimental providers that require a paid verification, leaked keys, or account signup automation are intentionally not integrated.
-- Live calls are non-streaming; the packet animation is driven by the bus, not by token streaming.
+### Local data
+
+Runtime data stays on this PC and is gitignored:
+
+| Path | Purpose |
+|---|---|
+| `.env` | Keys and local settings. Read by the server only. |
+| `archive/events.jsonl` | Append-only NVMe archive of the simulation. |
+| `archive/chats.jsonl` | Append-only Board Chat snapshots; replayed on boot. |
+| `workspace/agent-models.json` | Persisted per-chip model routing overrides. |
+| `workspace/subagent-models.json` | Persisted per-worker model choices. |
+| `workspace/peripherals/`, `workspace/protocols/` | Agent-fabricated peripherals / workspace files. |
+| `workspace/.snapshots/` | Rollback snapshots (up to 30). |
+| `runs/*.jsonl` | Per-process broadcast log. |
+
+---
+
+## Configuration
+
+Copy `.env.example` → `.env`.
+
+| Variable | Default | Notes |
+|---|---|---|
+| `KADO_API_KEY` | — | Required for live Kado turns. Read by the local server only; never sent to the browser. |
+| `KADO_BASE_URL` | `https://api.kado.so/v1` | Primary gateway. |
+| `KADO_MODEL` | `kado` | `kado` resolves to `Kado Standard · DeepSeek-V4.1-Flash-1017`. |
+| `INSTALL_ID` | `cadoboard-local` | Opaque per-user `safety_identifier` Kado asks for. No PII. |
+| `PORT` | `8787` | Server port. |
+| `DRY_MODE` | `0` | `1` forces local stand-ins for every provider (also implied when no Kado key is set). |
+| `FREE_ENABLED` | `1` | Keyless free subagent pool via Kilo AI Gateway. `0` turns it off. |
+| `FREE_BASE_URL` | `https://ai-gateway.kilo.ai/api/v1` | Anonymous free-model endpoint. |
+| `FREE_LIMIT_HOUR` / `FREE_ACTIVE` | `150` / `3` | App-side hourly request cap and concurrency cap. |
+| `FREE_MAX_TOKENS` / `FREE_TIMEOUT_MS` | `520` / `45000` | Per-call token cap and timeout. |
+| `FREE_EXTRA_MODELS` | — | Comma-separated extra free model ids to add to the roster. |
+| `KILO_API_KEY` | — | Optional, only for your own Kilo account. |
+| `OPENAI_API_KEY`, `OPENAI_MODEL` | — | Optional secondary provider. Dormant until both are set. |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible endpoint. |
+| `OPENAI_CHIPS` | — | Comma-separated chip ids routed to OpenAI by default. |
+| `OPENAI_RPM`, `OPENAI_ACTIVE`, `OPENAI_DAILY_REQUESTS`, `OPENAI_DAILY_TOKENS` | `30`, `3`, `500`, `2,000,000` | OpenAI's own meter, separate from Kado's PSU. |
+
+---
+
+## API
+
+All routes are served by the local Fastify server. Errors return `{ ok: false, reason }`.
+
+| Method & path | Body / query | Purpose |
+|---|---|---|
+| `GET /api/state` | — | Full snapshot: agents, PSU, free pool, archive, assignments, chats, board, goal, cache, logs. |
+| `GET /api/chats` | — | `{ chats, active }` — saved conversations (newest first) and any running chat. |
+| `POST /api/chat` | `{ conversationId?, message }` | Run one prompt through the whole board. Returns `{ ok, conversation, message }`; `conversationId` omitted starts a new conversation. |
+| `POST /api/goal` | `{ text }` | Start a standalone board run. |
+| `POST /api/ask` | `{ agent, question }` | Ask one chip by id, or `sub:<worker>` for a free worker. |
+| `POST /api/extend` | — | Dispatch the NIC to fabricate one peripheral into the free PCIe slot. |
+| `POST /api/revert` | `{ snapshotId }` | Roll the workspace back to a snapshot. |
+| `POST /api/reset` | — | Clear the blackboard and active goal (chat history is kept). |
+| `GET /api/archive` | `limit`, `offset`, `type`, `q`, `from`, `to` | Query the NVMe archive; `from`/`to` are epoch-ms bounds. Types: `log`, `goal`, `packet`, `subagent`, `chat`, `cache`, `agent`, `board`. |
+| `POST /api/agent-model` | `{ agent, model }` | Route a chip to `kado`, `openai` (only if configured) or `free:<model>`. |
+| `POST /api/subagent-model` | `{ worker, model }` | Assign a free-pool model id to a worker. |
+| `WS /ws` | — | Push channel: `hello` snapshot, then `packet`, `agent`, `log`, `goal`, `busy`, `psu`, `cache`, `board`, `subagent`, `freepool`, `assignments`, `chat`, `archive`, `boot`. |
+
+---
+
+## Privacy, limits & notes
+
+- **Keys never reach the browser.** The UI only talks to the local server's `/api` and `/ws`. `.env` is gitignored and never committed. Free-subagent prompts are redacted of key-like strings and carry no blackboard/secrets by default.
+- **Local history stays local.** Board Chat history is written only to `archive/chats.jsonl` on this PC; there is no cloud sync or telemetry. It is gitignored so pushing the repo does not publish your conversations.
+- **Free models are public.** Kilo's free roster may log/train on prompts; the UI warns about this. Use Kado for anything private.
+- **Kado daily counters reset at UTC midnight** and stay in memory, so restarting the server resets the current meters. `archive/events.jsonl` is the durable record of the simulation; `runs/*.jsonl` is a per-session broadcast log.
+- **OpenAI is optional and dormant** until `OPENAI_API_KEY` + `OPENAI_MODEL` are set. OpenAI's API is not included with a ChatGPT login/subscription.
+- **Web lookup is limited by Kado.** The NIC can search public pages through Kado; it cannot log in to private accounts or scrape a logged-in Facebook feed, and it is prompted to say so instead of inventing results.
+- **Not integrated on purpose:** providers that require paid verification (Experiential Labs returns HTTP 402 payment-verification errors for its free models), leaked/shared keys, or account signup automation.
+- **Single bus.** A goal run, chat reply, chip ask or board extension holds the bus until it finishes; concurrent requests get HTTP 409. A standalone goal/board action also holds off chat input until it completes.
+- **Not streaming tokens.** Live calls are non-streaming; chat and the board show live progress via WebSocket events (phase, cycle, active chips, elapsed time) and the answer arrives in one piece.
+
+### Troubleshooting
+
+- **Port already in use** — set `PORT=8788` in `.env` and restart (if using the dev UI on `:5173`, check `web/vite.config.ts` proxy target or run the built UI with `npm run build && npm start`).
+- **"board is still booting" / 409 busy** — wait for the POST sequence to finish and for the current run to end; the header shows connection and busy state.
+- **Everything answers instantly with canned text** — the board is in dry mode. Set a valid `KADO_API_KEY` in `.env` and set `DRY_MODE=0`, then restart.
+- **Free workers unavailable** — check `FREE_ENABLED` is not `0`; if the shared gateway is rate-limiting your IP, wait or add your own `KILO_API_KEY`.
+- **Want to start fresh?** — stop the server, remove `archive/events.jsonl` and/or `archive/chats.jsonl` (and `workspace/agent-models.json` / `subagent-models.json` to reset routing), then restart.
+
+---
 
 ## Roadmap ideas
 
+- Streaming token output inside Board Chat and the chip dossiers.
+- Export / import chat conversations and archive slices.
 - Replay a recorded session from `archive/events.jsonl` on the board with a scrubber.
 - Let the GPU agent emit layout hints that actually rearrange chips.
-- Streaming token output inside the chip dossiers.
+- Search conversation history from the Board Chat sidebar.
+
+## Contributing
+
+Issues and pull requests are welcome. Before opening a PR, run:
+
+```bash
+npm run typecheck
+npm run build
+```
+
+Never commit `.env`, `archive/`, `runs/`, or `workspace/` runtime files — they are already in `.gitignore`.
+
+## License
+
+No license has been chosen yet. If you plan to publish this repository for others to reuse, add a `LICENSE` file first.

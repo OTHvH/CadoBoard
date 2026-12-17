@@ -39,6 +39,21 @@ app.post("/api/goal", async (request, reply) => {
   return { ok: true };
 });
 
+app.post("/api/chat", async (request, reply) => {
+  const body = request.body as { conversationId?: string; message?: string } | undefined;
+  const result = await sim.chat(
+    body?.conversationId ? String(body.conversationId) : undefined,
+    String(body?.message ?? ""),
+  );
+  if (!result.ok) return reply.code(409).send(result);
+  return result;
+});
+
+app.get("/api/chats", async () => {
+  const state = sim.snapshot();
+  return { chats: state.chats, active: state.chatActive };
+});
+
 app.post("/api/ask", async (request, reply) => {
   const body = request.body as { agent?: string; question?: string } | undefined;
   const result = await sim.ask(String(body?.agent ?? ""), String(body?.question ?? ""));
@@ -168,6 +183,7 @@ const banner = [
   `  free     ${config.free.enabled ? `${config.free.models.length} keyless models via ${config.free.baseUrl}` : "disabled"}`,
   `  openai   ${config.openai.enabled ? `routed chips: ${config.openai.chips.join(", ") || "(none — pick in UI)"}` : "dormant (add OPENAI_API_KEY + OPENAI_MODEL to .env)"}`,
   `  archive  ${config.dirs.archive}/events.jsonl`,
+  `  chats    ${config.dirs.chatLog} (local, append-only)`,
   `  ui       http://localhost:5173  (dev)  ·  http://${config.host}:${config.port}  (built)`,
   "",
 ].join("\n");
@@ -176,7 +192,9 @@ console.log(banner);
 
 const shutdown = () => {
   sim.dispose();
-  void app.close().then(() => process.exit(0));
+  void sim.flush().finally(() => {
+    void app.close().then(() => process.exit(0));
+  });
 };
 
 process.on("SIGINT", shutdown);

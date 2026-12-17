@@ -10,6 +10,8 @@ archive/
 workspace/.snapshots/
 workspace/agent-models.json
 workspace/subagent-models.json
+workspace/peripherals/
+workspace/protocols/
 *.log
 .DS_Store
 Thumbs.db

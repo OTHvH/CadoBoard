@@ -26,6 +26,7 @@ const TYPE_FILTERS: { id: string; label: string }[] = [
   { id: "log", label: "LOGS" },
   { id: "packet", label: "PACKETS" },
   { id: "subagent", label: "SUBAGENTS" },
+  { id: "chat", label: "CHATS" },
   { id: "cache", label: "CACHE" },
   { id: "agent", label: "AGENTS" },
   { id: "board", label: "BOARD" },
@@ -70,6 +71,20 @@ function summarize(entry: ArchiveEntry): { title: string; detail: string } {
       return {
         title: `SUB:${String(call.worker).toUpperCase()} · ${call.workerName}${call.ok ? "" : " · FAILED"}`,
         detail: `${call.model}${call.actualModel && call.actualModel !== call.model ? ` → ${call.actualModel}` : ""} · ${call.tokens} tok · ${call.ms} ms · by ${call.by} — ${call.task} → ${call.answer ?? call.error ?? ""}`,
+      };
+    }
+    case "chat": {
+      const message = data?.message;
+      const role = message?.role === "user" ? "OPERATOR" : "BOARD";
+      return {
+        title: `CHAT · ${role} · ${String(data?.title ?? data?.conversationId ?? "")}`,
+        detail: `${String(message?.text ?? "").replace(/\s+/g, " ").slice(0, 240)}${
+          message?.status === "error"
+            ? " (failed)"
+            : typeof message?.elapsedMs === "number"
+              ? ` · ${(message.elapsedMs / 1000).toFixed(1)}s · ${message.tokens ?? 0} tok`
+              : ""
+        }`,
       };
     }
     case "cache": {

@@ -5,6 +5,9 @@ import type {
   ArchiveQuery,
   BoardView,
   BootLine,
+  ChatActive,
+  ChatConversation,
+  ChatMessage,
   GoalView,
   LogEntry,
   LogLevel,
@@ -17,6 +20,7 @@ import type {
 import { ArchiveStore } from "./archive.ts";
 import { Blackboard } from "./blackboard.ts";
 import { Bus } from "./bus.ts";
+import { ChatStore } from "./chatstore.ts";
 import { config } from "./config.ts";
 import { FreePool } from "./freepool.ts";
 import { BudgetError, Governor } from "./governor.ts";
@@ -87,6 +91,7 @@ async function writeJsonMap(path: string, map: Record<string, string>): Promise<
 export class Simulation {
   private readonly rawEmit: (event: ServerEvent) => void;
   private readonly archive: ArchiveStore;
+  private readonly chatStore: ChatStore;
   private readonly bus: Bus;
   private readonly governor: Governor;
   private readonly openaiGovernor: Governor;
@@ -102,6 +107,8 @@ export class Simulation {
   private subagents = new Map<string, SubagentManifest>();
   private readonly subViews = new Map<string, SubagentView>();
   private assignments: Record<string, string> = {};
+  private chats: ChatConversation[] = [];
+  private chatActive: ChatActive | null = null;
 
   private tick = 0;
   private logSeq = 0;
@@ -122,6 +129,7 @@ export class Simulation {
   constructor(private readonly emit: (event: ServerEvent) => void) {
     this.rawEmit = emit;
     this.archive = new ArchiveStore(config.dirs.archive);
+    this.chatStore = new ChatStore(config.dirs.chatLog);
     this.blackboard = new Blackboard(() => {
       this.emitEvent({ type: "cache", cache: this.blackboard.list() });
     });
@@ -139,6 +147,7 @@ export class Simulation {
   async init(): Promise<void> {
     await this.workspace.init();
     await this.archive.init();
+    this.chats = await this.chatStore.load();
     await this.loadSubagentRoster();
     this.assignments = await readJsonMap(config.dirs.agentModels);
     await this.reloadAgents(true);
@@ -178,6 +187,8 @@ export class Simulation {
       freePool: this.freePool.view(),
       archive: this.archive.view(),
       assignments: this.effectiveAssignments(),
+      chats: this.chatViews(),
+      chatActive: this.chatActive ? { ...this.chatActive } : null,
       board: this.board,
       goal: this.goal ? { ...this.goal } : null,
       cache: this.blackboard.list(),
@@ -224,6 +235,11 @@ export class Simulation {
     this.bus.dispose();
   }
 
+  /** Wait for queued archive / chat-history appends (used at shutdown). */
+  async flush(): Promise<void> {
+    await Promise.all([this.archive.flush(), this.chatStore.flush()]);
+  }
+
   private async bootSequence(): Promise<void> {
     this.log("info", "power good — POST starting");
     await sleep(300);
@@ -239,6 +255,12 @@ export class Simulation {
     this.booted = true;
     this.running = true;
     this.log("info", "NVMe archive armed — every event is appended to archive/events.jsonl");
+    if (this.chats.length > 0) {
+      this.log(
+        "info",
+        `chat history restored — ${this.chats.length} conversation${this.chats.length === 1 ? "" : "s"} from archive/chats.jsonl`,
+      );
+    }
     this.log(
       "info",
       config.dry
@@ -602,6 +624,142 @@ export class Simulation {
     }
   }
 
+  /* ------------------------------- chat ------------------------------- */
+
+  private cloneConversation(conversation: ChatConversation): ChatConversation {
+    return { ...conversation, messages: conversation.messages.map((message) => ({ ...message })) };
+  }
+
+  /** Newest conversation first, deep-copied for snapshots and wire events. */
+  private chatViews(): ChatConversation[] {
+    return [...this.chats]
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .map((conversation) => this.cloneConversation(conversation));
+  }
+
+  private chatHistory(conversation: ChatConversation, maxMessages = 10): string {
+    const recent = conversation.messages.slice(-maxMessages);
+    if (recent.length === 0) return "";
+    const lines = recent.map((message) => {
+      const who = message.role === "user" ? "Operator" : "Board";
+      const failed = message.status === "error" ? " (failed)" : "";
+      return `${who}${failed}: ${short(message.text, 700)}`;
+    });
+    let text = lines.join("\n");
+    if (text.length > 5000) text = text.slice(text.length - 5000);
+    return text;
+  }
+
+  private emitChat(conversation?: ChatConversation, message?: ChatMessage): void {
+    this.emitEvent({
+      type: "chat",
+      chats: this.chatViews(),
+      active: this.chatActive ? { ...this.chatActive } : null,
+      conversation: conversation ? this.cloneConversation(conversation) : undefined,
+      message: message ? { ...message } : undefined,
+    });
+  }
+
+  private totalAgentTokens(): number {
+    let total = 0;
+    for (const agent of this.agents.values()) total += agent.tokens;
+    return total;
+  }
+
+  /**
+   * One operator prompt in a persistent local conversation. The whole board
+   * answers it (BIOS → CPU → chips → synthesis), prior turns are handed to
+   * BIOS and the blackboard as conversation context, and both the prompt and
+   * the finished answer are appended to archive/chats.jsonl.
+   */
+  async chat(
+    conversationId: string | undefined,
+    rawMessage: string,
+  ): Promise<{ ok: boolean; conversation?: ChatConversation; message?: ChatMessage; reason?: string }> {
+    const text = rawMessage.trim();
+    if (!text) return { ok: false, reason: "empty message" };
+    if (!this.booted) return { ok: false, reason: "board is still booting" };
+    if (this.busy) return { ok: false, reason: "bus busy — wait for the current run to finish" };
+
+    const requestedId = (conversationId ?? "").trim();
+    let conversation = requestedId
+      ? this.chats.find((entry) => entry.id === requestedId)
+      : undefined;
+    if (requestedId && !conversation) {
+      return { ok: false, reason: `no such conversation: ${requestedId}` };
+    }
+
+    const history = conversation ? this.chatHistory(conversation) : "";
+    const now = Date.now();
+    if (!conversation) {
+      conversation = {
+        id: uid("chat"),
+        title: short(text, 64),
+        createdAt: now,
+        updatedAt: now,
+        messages: [],
+      };
+      this.chats.unshift(conversation);
+    }
+    const activeConversation = conversation;
+    const userMessage: ChatMessage = { id: uid("msg"), role: "user", text, at: now };
+    activeConversation.messages.push(userMessage);
+    activeConversation.updatedAt = now;
+
+    const tokensBefore = this.totalAgentTokens();
+    const goal: GoalView = {
+      id: uid("goal"),
+      text,
+      status: "planning",
+      round: 0,
+      startedAt: now,
+    };
+
+    this.goal = goal;
+    this.emitEvent({ type: "goal", goal: { ...goal } });
+    this.setBusy(true);
+    this.chatActive = { conversationId: activeConversation.id, goalId: goal.id, startedAt: now };
+
+    void this.chatStore.save(activeConversation);
+    this.emitChat(activeConversation, userMessage);
+
+    let reply!: ChatMessage;
+    const done = this.execute(goal, history)
+      .catch((error) => this.fail(goal, error))
+      .then(async () => {
+        const at = Date.now();
+        const ok = goal.status === "done";
+        reply = {
+          id: uid("msg"),
+          role: "assistant",
+          text: ok
+            ? goal.result ?? "(no output)"
+            : `Board run failed: ${goal.error ?? "unknown error"}`,
+          at,
+          goalId: goal.id,
+          status: ok ? "done" : "error",
+          elapsedMs: Math.max(0, at - goal.startedAt),
+          tokens: Math.max(0, this.totalAgentTokens() - tokensBefore),
+          cycles: goal.round,
+          model: config.modelLabel,
+          error: goal.error,
+        };
+        activeConversation.messages.push(reply);
+        activeConversation.updatedAt = at;
+        this.chatActive = null;
+        this.chatStore.save(activeConversation);
+        this.emitChat(activeConversation, reply);
+      })
+      .finally(() => this.setBusy(false));
+
+    await done;
+    return {
+      ok: true,
+      conversation: this.cloneConversation(activeConversation),
+      message: { ...reply },
+    };
+  }
+
   /* ------------------------------ goal ------------------------------ */
 
   submitGoal(text: string): { ok: boolean; reason?: string } {
@@ -631,9 +789,18 @@ export class Simulation {
     return { ok: true };
   }
 
-  private async execute(goal: GoalView): Promise<void> {
+  private async execute(goal: GoalView, chatHistory?: string): Promise<void> {
     this.log("info", `operator goal: ${short(goal.text, 130)}`);
     this.blackboard.set("goal", goal.text, "operator");
+    if (chatHistory !== undefined) {
+      this.blackboard.set(
+        "chat:history",
+        chatHistory || "(new conversation — no prior turns)",
+        "operator",
+      );
+    } else if (this.blackboard.keys().includes("chat:history")) {
+      this.blackboard.set("chat:history", "(none — standalone goal run)", "operator");
+    }
 
     await this.bus.deliver({
       src: "nic",
@@ -642,7 +809,7 @@ export class Simulation {
       label: short(goal.text, 34),
     });
 
-    const queue = await this.decompose(goal);
+    const queue = await this.decompose(goal, chatHistory);
     if (queue.length === 0) {
       this.fail(goal, new Error("BIOS produced no dispatchable tasks"));
       return;
@@ -703,7 +870,7 @@ export class Simulation {
 
   /* --------------------------- reasoning --------------------------- */
 
-  private async decompose(goal: GoalView): Promise<QueueItem[]> {
+  private async decompose(goal: GoalView, chatHistory?: string): Promise<QueueItem[]> {
     const bios = this.registry.agents.get("bios");
     if (!bios) throw new Error("BIOS agent missing");
 
@@ -719,7 +886,22 @@ export class Simulation {
       agent: "bios",
       purpose: "bios",
       system: bios.system,
-      user: `OPERATOR GOAL\n${goal.text}\n\nBOARD ROSTER\n${roster}\n\nReturn the task graph as JSON.`,
+      user: [
+        `OPERATOR GOAL`,
+        goal.text,
+        "",
+        "BOARD ROSTER",
+        roster,
+        ...(chatHistory
+          ? [
+              "",
+              "CONVERSATION SO FAR (use this context for follow-ups; do not repeat old answers unless asked):",
+              chatHistory,
+            ]
+          : []),
+        "",
+        "Return the task graph as JSON.",
+      ].join("\n"),
       meta: { goal: goal.text },
       maxTokens: 700,
     });

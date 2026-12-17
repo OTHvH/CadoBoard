@@ -29,6 +29,14 @@ function payloadFor(event: ServerEvent): unknown | undefined {
       return event.board;
     case "agent":
       return event.agent;
+    case "chat":
+      // Only message updates are archived; active-state changes are transient.
+      if (!event.message || !event.conversation) return undefined;
+      return {
+        conversationId: event.conversation.id,
+        title: event.conversation.title,
+        message: event.message,
+      };
     default:
       return undefined;
   }

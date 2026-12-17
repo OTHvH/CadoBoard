@@ -97,6 +97,41 @@ export interface FreePoolView {
   lastError?: string;
 }
 
+/* --------------------------------- chat --------------------------------- */
+
+export type ChatRole = "user" | "assistant";
+
+export interface ChatMessage {
+  id: string;
+  role: ChatRole;
+  text: string;
+  at: number;
+  /** Goal that produced an assistant reply. */
+  goalId?: string;
+  /** Assistant replies only: whether the board run completed or failed. */
+  status?: "done" | "error";
+  elapsedMs?: number;
+  tokens?: number;
+  cycles?: number;
+  /** Model label the board was using for the run. */
+  model?: string;
+  error?: string;
+}
+
+export interface ChatConversation {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  messages: ChatMessage[];
+}
+
+export interface ChatActive {
+  conversationId: string;
+  goalId: string;
+  startedAt: number;
+}
+
 /* -------------------------------- archive -------------------------------- */
 
 export interface ArchiveView {
@@ -222,6 +257,10 @@ export interface Snapshot {
   archive: ArchiveView;
   /** Effective per-chip model routing: "kado" | "openai" | "free:<model>". */
   assignments: Record<string, string>;
+  /** Locally persisted chat history, newest conversation first. */
+  chats: ChatConversation[];
+  /** Set while a chat prompt is running through the board. */
+  chatActive: ChatActive | null;
   board: BoardView;
   goal: GoalView | null;
   cache: CacheEntry[];
@@ -243,6 +282,14 @@ export type ServerEvent =
   | { type: "subagent"; subagent: SubagentView; call?: SubagentCall; pool: FreePoolView }
   | { type: "freepool"; pool: FreePoolView }
   | { type: "assignments"; assignments: Record<string, string> }
+  | {
+      type: "chat";
+      chats: ChatConversation[];
+      active: ChatActive | null;
+      /** Present when this update adds a message (the one archived). */
+      conversation?: ChatConversation;
+      message?: ChatMessage;
+    }
   | { type: "archive"; archive: ArchiveView }
   | { type: "boot"; line: BootLine }
   | { type: "hello-miss"; reason: string };

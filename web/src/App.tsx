@@ -3,6 +3,7 @@ import type { GoalView } from "@shared/types";
 import { Board } from "./board/Board";
 import { PacketLayer } from "./board/Packets";
 import { buildGeometry } from "./board/layout";
+import { ChatModal } from "./components/ChatModal";
 import { Modal } from "./components/Modal";
 import { PsuMeter } from "./components/PsuMeter";
 import { SubagentBay } from "./components/SubagentBay";
@@ -20,6 +21,7 @@ type ModalState =
   | { type: "subagents" }
   | { type: "power" }
   | { type: "goal"; goal: GoalView }
+  | { type: "chat" }
   | null;
 
 function readRoute(): Route {
@@ -54,9 +56,20 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [notice]);
 
-  /* Pop a run-complete popup when an active goal finishes. */
+  /* Pop a run-complete popup when an active goal finishes — except for chat,
+     whose answer already lands in the conversation. */
   const prevGoal = useRef<{ id: string; status: string } | null>(null);
   const goalSnapshot = snap?.goal;
+  const chatActive = snap?.chatActive ?? null;
+  const chatGoalIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const conversation of snap?.chats ?? []) {
+      for (const message of conversation.messages) {
+        if (message.goalId) ids.add(message.goalId);
+      }
+    }
+    return ids;
+  }, [snap?.chats]);
   useEffect(() => {
     if (!goalSnapshot) {
       prevGoal.current = null;
@@ -65,11 +78,13 @@ export default function App() {
     const prev = prevGoal.current;
     const wasActive = prev?.status === "planning" || prev?.status === "running";
     const justFinished = goalSnapshot.status === "done" || goalSnapshot.status === "error";
-    if (prev && prev.id === goalSnapshot.id && wasActive && justFinished) {
+    const fromChat =
+      chatActive?.goalId === goalSnapshot.id || chatGoalIds.has(goalSnapshot.id);
+    if (prev && prev.id === goalSnapshot.id && wasActive && justFinished && !fromChat) {
       setModal({ type: "goal", goal: { ...goalSnapshot } });
     }
     prevGoal.current = { id: goalSnapshot.id, status: goalSnapshot.status };
-  }, [goalSnapshot]);
+  }, [goalSnapshot, chatActive, chatGoalIds]);
 
   const board = snap?.board;
   const geometry = useMemo(() => (board ? buildGeometry(board) : {}), [board]);
@@ -261,6 +276,15 @@ export default function App() {
             RESET
           </button>
           <button
+            className="btn chat-btn"
+            type="button"
+            onClick={() => setModal({ type: "chat" })}
+            title="Open Board Chat — one prompt answered by the whole board, with local history"
+          >
+            CHAT
+            {snap.chats.length > 0 && <span className="badge">{snap.chats.length}</span>}
+          </button>
+          <button
             className="btn archive-btn"
             type="button"
             onClick={openArchive}
@@ -415,6 +439,15 @@ export default function App() {
       )}
 
       {modal?.type === "power" && <PowerModal snap={snap} onClose={() => setModal(null)} />}
+
+      {modal?.type === "chat" && (
+        <ChatModal
+          snap={snap}
+          busy={active}
+          onClose={() => setModal(null)}
+          onOpenArchive={openArchive}
+        />
+      )}
 
       {modal?.type === "goal" && (
         <GoalModal

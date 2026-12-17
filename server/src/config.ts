@@ -77,6 +77,8 @@ export const config = {
     subagentModels: resolve(ROOT, "workspace", "subagent-models.json"),
     /** Persisted per-chip model routing overrides. */
     agentModels: resolve(ROOT, "workspace", "agent-models.json"),
+    /** Local persisted chat history (append-only conversation snapshots). */
+    chatLog: resolve(ROOT, "archive", "chats.jsonl"),
   },
 
   /**
