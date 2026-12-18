@@ -1,16 +1,43 @@
 import { appendFile, mkdir, readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { dirname } from "node:path";
-import type { ChatConversation, ChatMessage } from "../../shared/types.ts";
+import type { ChatConversation, ChatMessage, ThinkView } from "../../shared/types.ts";
+
+function cloneThink(think: ThinkView): ThinkView {
+  return {
+    ...think,
+    criteria: [...think.criteria],
+    steps: think.steps.map((step) => ({ ...step })),
+  };
+}
+
+function cloneMessage(message: ChatMessage): ChatMessage {
+  return {
+    ...message,
+    ...(message.files ? { files: [...message.files] } : {}),
+    ...(message.think ? { think: cloneThink(message.think) } : {}),
+  };
+}
 
 function cloneConversation(conversation: ChatConversation): ChatConversation {
   return {
     ...conversation,
-    messages: conversation.messages.map((message) => ({
-      ...message,
-      ...(message.files ? { files: [...message.files] } : {}),
-    })),
+    messages: conversation.messages.map(cloneMessage),
   };
+}
+
+/**
+ * Older chats stored the build folder only on their messages. Promote the
+ * latest folder-tagged message so those conversations stay project-scoped
+ * instead of leaking into general chats.
+ */
+function withFolderScope(conversation: ChatConversation): ChatConversation {
+  if (conversation.folder) return conversation;
+  for (let index = conversation.messages.length - 1; index >= 0; index -= 1) {
+    const folder = conversation.messages[index]?.folder;
+    if (folder) return { ...conversation, folder };
+  }
+  return conversation;
 }
 
 function validMessage(value: unknown): value is ChatMessage {
@@ -62,13 +89,7 @@ export class ChatStore {
         try {
           const parsed = JSON.parse(line);
           if (!validConversation(parsed)) continue;
-          latest.set(parsed.id, {
-            ...parsed,
-            messages: parsed.messages.map((message) => ({
-              ...message,
-              ...(message.files ? { files: [...message.files] } : {}),
-            })),
-          });
+          latest.set(parsed.id, withFolderScope(cloneConversation(parsed)));
         } catch {
           // A torn trailing line from a hard shutdown is skipped.
         }

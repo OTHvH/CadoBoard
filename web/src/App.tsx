@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import type { GoalView } from "@shared/types";
-import { Board } from "./board/Board";
-import { PacketLayer } from "./board/Packets";
+import { NetworkStage } from "./board/NetworkStage";
 import { buildGeometry } from "./board/layout";
 import { ChatModal } from "./components/ChatModal";
 import { Modal } from "./components/Modal";
@@ -325,7 +324,7 @@ export default function App() {
             className="btn"
             type="button"
             onClick={() => openPc("main")}
-            title="Open the PC rack — click any PC to see its motherboard and components"
+            title="Open the PC network rack — main server, simulated PCs and LAN workers"
           >
             PCS
             <span className="badge">{snap.pcs.length}</span>
@@ -390,27 +389,15 @@ export default function App() {
 
       <main className="main">
         <section className="stage">
-          <div className="board-wrap">
-            <div className="board-corner board-corner-tl" />
-            <div className="board-corner board-corner-tr" />
-            <div className="board-corner board-corner-bl" />
-            <div className="board-corner board-corner-br" />
-            <Board
-              agents={snap.agents}
-              board={snap.board}
-              selected={selected}
-              subagents={snap.subagents}
-              archive={snap.archive}
-              archiveOpen={false}
-              onSelect={selectFromBoard}
-              onOpenArchive={openArchive}
-            />
-            <PacketLayer packets={packets} geometry={geometry} />
-            <div className="board-hint">
-              click a chip for its dossier · click <b>SUB</b> for free models · click <b>PCIE-1</b> for
-              the archive
-            </div>
-          </div>
+          <NetworkStage
+            snap={snap}
+            packets={packets}
+            geometry={geometry}
+            selected={selected}
+            onSelect={selectFromBoard}
+            onOpenArchive={openArchive}
+            onOpenPc={openPc}
+          />
 
           <PcRack pcs={snap.pcs} onOpen={openPc} />
 
@@ -429,6 +416,11 @@ export default function App() {
             </span>
             <span className="sep">·</span>
             <span>archive {snap.archive.total.toLocaleString()}</span>
+            <span className="sep">·</span>
+            <span>
+              {snap.pcs.filter((pc) => pc.role === "sim").length} sim PC
+              {snap.pcs.filter((pc) => pc.role === "sim").length === 1 ? "" : "s"}
+            </span>
             <span className="sep">·</span>
             <span>{snap.agents.length} chips</span>
           </div>

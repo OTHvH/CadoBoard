@@ -99,12 +99,15 @@ export interface FreePoolView {
 
 /* ------------------------------ thinking mode ------------------------------ */
 
+export type ThinkMode = "think" | "quick";
+
 export type ThinkPhase =
   | "research"
   | "plan"
   | "act"
   | "critique"
   | "refine"
+  | "retry"
   | "done"
   | "stop";
 
@@ -120,6 +123,8 @@ export interface ThinkStep {
 }
 
 export interface ThinkView {
+  /** "think" runs the full research/plan/act/critique/refine/retry loop until the bar. */
+  mode?: ThinkMode;
   /** Completed plan → act → critique iterations. */
   attempts: number;
   maxAttempts: number;
@@ -134,6 +139,7 @@ export interface ThinkView {
 
 /* --------------------------- main + worker PCs --------------------------- */
 
+export type PcRole = "main" | "worker" | "sim";
 export type ComponentRole = "cpu" | "ram" | "nic" | "gpu" | "psu" | "hub";
 export type PcProvider = "kado" | "openai" | "free" | "none";
 
@@ -155,8 +161,10 @@ export type PcState = "main" | "online" | "busy" | "incomplete" | "offline";
 export interface PcView {
   id: string;
   name: string;
-  /** Main PC orchestrates; worker PCs execute tasks over the LAN. */
-  role: "main" | "worker";
+  /** Main PC orchestrates (main server); LAN workers and simulated PCs execute. */
+  role: PcRole;
+  /** True for the extra simulated PCs connected to the main server inside the simulation. */
+  simulated?: boolean;
   host: string;
   platform?: string;
   state: PcState;
@@ -225,6 +233,8 @@ export interface ChatMessage {
   folder?: string;
   /** Files written into the build folder by this run (relative paths). */
   files?: string[];
+  /** Persisted thinking trace for an assistant reply (visible in the chat thread). */
+  think?: ThinkView;
 }
 
 export interface ChatConversation {
@@ -232,8 +242,10 @@ export interface ChatConversation {
   title: string;
   createdAt: number;
   updatedAt: number;
-  /** Local build folder this conversation is currently building in. */
+  /** Local build folder this conversation is building in (the project scope). */
   folder?: string;
+  /** Preferred Board Chat mode for the next prompt (defaults to thinking on). */
+  thinking?: boolean;
   messages: ChatMessage[];
 }
 

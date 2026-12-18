@@ -5,7 +5,8 @@ import {
   useState,
   type KeyboardEvent,
 } from "react";
-import type { ChatMessage, Snapshot } from "@shared/types";
+import type { ChatConversation, ChatMessage, FolderView, Snapshot } from "@shared/types";
+import { ThinkPanel } from "./ThinkTrace";
 import { Modal } from "./Modal";
 
 const SUGGESTIONS = [
@@ -28,8 +29,14 @@ function folderName(path: string): string {
   return parts[parts.length - 1] ?? path;
 }
 
+function folderKey(value?: string | null): string {
+  return (value ?? "").trim().replace(/[\\/]+$/, "").toLowerCase();
+}
+
 function sameFolder(a: string | null | undefined, b: string | null | undefined): boolean {
-  return !!a && a === b;
+  const left = folderKey(a);
+  const right = folderKey(b);
+  return !!left && left === right;
 }
 
 function timeOf(at: number): string {
@@ -107,6 +114,7 @@ export function ChatModal({
   const [error, setError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [nowTs, setNowTs] = useState(() => Date.now());
+  const [thinkOn, setThinkOn] = useState(true);
 
   const initialConversation = conversationId
     ? chats.find((entry) => entry.id === conversationId) ?? null
@@ -119,27 +127,50 @@ export function ChatModal({
 
   const listRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
-  const lastSyncedConversation = useRef<string | null>(conversationId);
 
   const conversation = conversationId
     ? chats.find((entry) => entry.id === conversationId) ?? null
     : null;
   const messages = conversation?.messages ?? [];
-  const folders = snap.folders ?? [];
+  const savedFolders = snap.folders ?? [];
+  const folderViews = useMemo(() => {
+    const map = new Map<string, FolderView>();
+    for (const folder of savedFolders) map.set(folderKey(folder.path), folder);
+    for (const entry of chats) {
+      if (!entry.folder) continue;
+      const key = folderKey(entry.folder);
+      if (!key || map.has(key)) continue;
+      map.set(key, {
+        path: entry.folder,
+        name: folderName(entry.folder),
+        fileCount: 0,
+        preview: [],
+        exists: true,
+        addedAt: entry.createdAt,
+        lastUsedAt: entry.updatedAt,
+      });
+    }
+    return [...map.values()].sort((a, b) => b.lastUsedAt - a.lastUsedAt);
+  }, [savedFolders, chats]);
+  const generalChats = useMemo(
+    () => chats.filter((entry) => !entry.folder),
+    [chats],
+  );
+  const projectChats = useMemo(
+    () =>
+      selectedFolder
+        ? chats.filter((entry) => sameFolder(entry.folder, selectedFolder))
+        : [],
+    [chats, selectedFolder],
+  );
   const activeConvId = chatActive?.conversationId ?? null;
   const activeRunFolder = chatActive?.folder ?? null;
-  const convFolder = conversation?.folder ?? null;
 
-  /* Follow the selected conversation's remembered build folder. */
+  /* Restore the conversation's remembered thinking-mode toggle. */
   useEffect(() => {
-    if (conversationId === lastSyncedConversation.current) return;
-    lastSyncedConversation.current = conversationId;
-    const next =
-      convFolder ?? (conversationId && conversationId === activeConvId ? activeRunFolder : null);
-    setSelectedFolder(next);
-    setFolderDraft(next ?? "");
-    setFolderError(null);
-  }, [conversationId, convFolder, activeConvId, activeRunFolder]);
+    setThinkOn(conversation?.thinking ?? true);
+  }, [conversationId, conversation?.thinking]);
+
   const sending = pendingNew || pendingId !== null;
   const runningHere =
     (pendingNew && !conversationId) ||
@@ -167,10 +198,11 @@ export function ChatModal({
 
   /* Keep the thread pinned to the newest message. */
   const messageCount = messages.length;
+  const liveSteps = snap.goal?.think?.steps.length ?? 0;
   useEffect(() => {
     const el = listRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [messageCount, conversationId, runningHere, pendingText]);
+  }, [messageCount, conversationId, runningHere, pendingText, liveSteps]);
 
   /* Auto-grow the composer. */
   useEffect(() => {
@@ -196,6 +228,20 @@ export function ChatModal({
     }
   };
 
+  /** Open a project folder and show only the chats scoped to it. */
+  const openProject = (resolved: string) => {
+    const latest = chats
+      .filter((entry) => sameFolder(entry.folder, resolved))
+      .sort((a, b) => b.updatedAt - a.updatedAt)[0];
+    setSelectedFolder(resolved);
+    setFolderDraft(resolved);
+    setFolderError(null);
+    setError(null);
+    setConversationId(latest ? latest.id : null);
+    if (!latest) setThinkOn(true);
+    inputRef.current?.focus();
+  };
+
   const selectFolder = async (rawPath: string) => {
     const path = rawPath.trim();
     if (!path || folderBusy) return;
@@ -213,8 +259,7 @@ export function ChatModal({
         return;
       }
       const resolved = String(data.folder?.path ?? path);
-      setSelectedFolder(resolved);
-      setFolderDraft(resolved);
+      openProject(resolved);
     } catch {
       setFolderError("server unreachable");
     } finally {
@@ -222,10 +267,34 @@ export function ChatModal({
     }
   };
 
-  const clearFolder = () => {
+  const leaveFolder = () => {
     setSelectedFolder(null);
     setFolderDraft("");
     setFolderError(null);
+    if (conversation?.folder) {
+      setConversationId(null);
+        setThinkOn(true);
+    }
+  };
+
+  const newGeneralChat = () => {
+    setConversationId(null);
+    setSelectedFolder(null);
+    setFolderDraft("");
+    setFolderError(null);
+    setError(null);
+    setThinkOn(true);
+    inputRef.current?.focus();
+  };
+
+  const newProjectChat = () => {
+    if (!selectedFolder) return;
+    setConversationId(null);
+    setFolderDraft(selectedFolder);
+    setFolderError(null);
+    setError(null);
+    setThinkOn(true);
+    inputRef.current?.focus();
   };
 
   const removeFolder = async (path: string) => {
@@ -241,11 +310,24 @@ export function ChatModal({
         setFolderError(String(data.reason ?? "could not remove folder"));
         return;
       }
-      if (sameFolder(selectedFolder, path)) clearFolder();
+      if (sameFolder(selectedFolder, path)) leaveFolder();
     } catch {
       setFolderError("server unreachable");
     } finally {
       setFolderBusy(false);
+    }
+  };
+
+  const toggleThink = () => {
+    if (locked) return;
+    const next = !thinkOn;
+    setThinkOn(next);
+    if (conversationId) {
+      void fetch("/api/chat-mode", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ conversationId, thinking: next }),
+      }).catch(() => undefined);
     }
   };
 
@@ -269,6 +351,7 @@ export function ChatModal({
           conversationId: targetId ?? undefined,
           message: text,
           folder: selectedFolder ?? "",
+          thinking: thinkOn,
         }),
       });
       const data = await response.json().catch(() => ({}));
@@ -338,12 +421,54 @@ export function ChatModal({
     ? `attempt ${thinkNow.attempts}/${thinkNow.maxAttempts} · critic ${thinkNow.score}/100${thinkStep ? ` · ${thinkStep.title}` : ""}`
     : "";
   const suggestions = selectedFolder ? BUILD_SUGGESTIONS : SUGGESTIONS;
+  const savedFolderKeys = new Set(savedFolders.map((folder) => folderKey(folder.path)));
+
+  /** Open a conversation and follow its project scope (or general list). */
+  const openConversation = (entry: ChatConversation) => {
+    if (sending || folderBusy) return;
+    const nextFolder = entry.folder ?? null;
+    setConversationId(entry.id);
+    setSelectedFolder(nextFolder);
+    setFolderDraft(nextFolder ?? "");
+    setFolderError(null);
+    setError(null);
+  };
+
+  const renderConversation = (entry: ChatConversation) => {
+    const last = entry.messages[entry.messages.length - 1];
+    const live = entry.id === activeConvId;
+    return (
+      <button
+        key={entry.id}
+        type="button"
+        disabled={sending || folderBusy}
+        className={`chat-conv ${entry.id === conversationId ? "chat-conv-active" : ""}`}
+        onClick={() => openConversation(entry)}
+      >
+        <div className="chat-conv-top">
+          <span className="chat-conv-title">{entry.title}</span>
+          <span className="chat-conv-time">{whenOf(entry.updatedAt)}</span>
+        </div>
+        <div className="chat-conv-preview">
+          {last ? `${last.role === "user" ? "You" : "Board"}: ${last.text}` : "empty"}
+        </div>
+        <div className="chat-conv-meta">
+          <span>
+            {entry.messages.length} message{entry.messages.length === 1 ? "" : "s"}
+            {entry.folder ? ` · ${folderName(entry.folder)}` : " · general"}
+            {entry.thinking === false ? " · quick" : ""}
+          </span>
+          {live && <span className="chat-running-tag">● working</span>}
+        </div>
+      </button>
+    );
+  };
 
   return (
     <Modal
-      eyebrow="CADO CHAT · LOCAL HISTORY"
+      eyebrow="CADO CHAT · PROJECT SCOPED · LOCAL HISTORY"
       title="Board Chat"
-      subtitle="Ask one question and the whole motherboard works on it: BIOS splits it up, CPU0 dispatches chips, RAM keeps memory, and CPU0 returns a single clean answer. Every conversation is remembered on this PC."
+      subtitle="Ask one question and the whole motherboard works on it: BIOS splits it up, CPU0 dispatches chips, RAM keeps memory, and CPU0 returns a single clean answer. Thinking mode keeps a visible research → plan → act → critique → refine → retry trace until the criteria pass. Conversations are scoped to project folders or kept in general chats — only on this PC."
       onClose={onClose}
       size="xl"
     >
@@ -353,140 +478,137 @@ export function ChatModal({
             className="btn primary chat-new"
             type="button"
             disabled={sending || folderBusy}
-            onClick={() => {
-              setConversationId(null);
-              lastSyncedConversation.current = null;
-              setSelectedFolder(null);
-              setFolderDraft("");
-              setFolderError(null);
-              setError(null);
-              inputRef.current?.focus();
-            }}
+            onClick={newGeneralChat}
+            title="Start a new general chat (not tied to a project folder)"
           >
-            ＋ NEW CHAT
+            ＋ NEW GENERAL CHAT
           </button>
 
-          <div className="chat-side-head">
-            <span className="eyebrow">FOLDERS</span>
-            <span className="pane-count">{folders.length}</span>
-          </div>
-          <p className="chat-side-hint">
-            Type a folder path on this PC (or pick a recent one), then ask the board to build
-            in it. Created if missing.
-          </p>
-          <form
-            className="chat-folder-form"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void selectFolder(folderDraft);
-            }}
-          >
-            <input
-              className="chat-folder-input"
-              value={folderDraft}
-              onChange={(event) => setFolderDraft(event.target.value)}
-              placeholder="C:\Users\you\Projects\my-game"
-              spellCheck={false}
-              autoComplete="off"
-              disabled={locked || folderBusy}
-              aria-label="Build folder path"
-            />
-            <button
-              className="btn primary chat-folder-use"
-              type="submit"
-              disabled={locked || folderBusy || !folderDraft.trim()}
+          <div className="chat-side-scroll">
+            <div className="chat-side-head">
+              <span className="eyebrow">PROJECT FOLDERS</span>
+              <span className="pane-count">{folderViews.length}</span>
+            </div>
+            <p className="chat-side-hint">
+              Click a project folder to open its chats. Type a folder path on this PC (created if
+              missing), then the board builds files inside it.
+            </p>
+            <form
+              className="chat-folder-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void selectFolder(folderDraft);
+              }}
             >
-              {folderBusy ? "…" : "USE"}
-            </button>
-          </form>
-          {folderError && <div className="chat-folder-error">{folderError}</div>}
+              <input
+                className="chat-folder-input"
+                value={folderDraft}
+                onChange={(event) => setFolderDraft(event.target.value)}
+                placeholder="C:\Users\you\Projects\my-game"
+                spellCheck={false}
+                autoComplete="off"
+                disabled={locked || folderBusy}
+                aria-label="Build folder path"
+              />
+              <button
+                className="btn primary chat-folder-use"
+                type="submit"
+                disabled={locked || folderBusy || !folderDraft.trim()}
+              >
+                {folderBusy ? "…" : "USE"}
+              </button>
+            </form>
+            {folderError && <div className="chat-folder-error">{folderError}</div>}
 
-          <div className="chat-folder-list">
-            {folders.length === 0 && (
-              <div className="empty-small">no folders yet — type a full path above</div>
-            )}
-            {folders.map((folder) => {
-              const active = sameFolder(selectedFolder, folder.path);
-              return (
-                <div
-                  className={`chat-folder-item ${active ? "chat-folder-item-active" : ""}`}
-                  key={folder.path}
-                >
-                  <button
-                    type="button"
-                    className="chat-folder-pick"
-                    onClick={() => void selectFolder(folder.path)}
-                    disabled={locked || folderBusy}
-                    title={folder.path}
+            <div className="chat-folder-list">
+              {folderViews.length === 0 && (
+                <div className="empty-small">no project folders yet — type a full path above</div>
+              )}
+              {folderViews.map((folder) => {
+                const active = sameFolder(selectedFolder, folder.path);
+                const count = chats.filter((entry) => sameFolder(entry.folder, folder.path)).length;
+                const saved = savedFolderKeys.has(folderKey(folder.path));
+                return (
+                  <div
+                    className={`chat-folder-item ${active ? "chat-folder-item-active" : ""}`}
+                    key={folder.path}
                   >
-                    <span className="chat-folder-name">{folder.name}</span>
-                    <span className="chat-folder-meta">
-                      {folder.exists
-                        ? `${folder.fileCount} file${folder.fileCount === 1 ? "" : "s"}`
-                        : "missing on disk"}
-                      {folder.preview.length > 0
-                        ? ` · ${folder.preview.slice(0, 3).join(" · ")}`
-                        : ""}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    className="chat-folder-remove"
-                    onClick={() => void removeFolder(folder.path)}
-                    disabled={locked || folderBusy}
-                    aria-label={`Remove ${folder.path} from recent folders`}
-                    title="Remove from recent folders (files stay on disk)"
-                  >
-                    ×
-                  </button>
+                    <button
+                      type="button"
+                      className="chat-folder-pick"
+                      onClick={() => openProject(folder.path)}
+                      disabled={sending || folderBusy}
+                      title={`${folder.path} — open this project's chats`}
+                    >
+                      <span className="chat-folder-name">{folder.name}</span>
+                      <span className="chat-folder-meta">
+                        {count} chat{count === 1 ? "" : "s"} ·{" "}
+                        {folder.exists
+                          ? `${folder.fileCount} file${folder.fileCount === 1 ? "" : "s"}`
+                          : "missing on disk"}
+                        {folder.preview.length > 0
+                          ? ` · ${folder.preview.slice(0, 3).join(" · ")}`
+                          : ""}
+                      </span>
+                    </button>
+                    {saved && (
+                      <button
+                        type="button"
+                        className="chat-folder-remove"
+                        onClick={() => void removeFolder(folder.path)}
+                        disabled={sending || folderBusy}
+                        aria-label={`Remove ${folder.path} from recent folders`}
+                        title="Remove from recent folders (files stay on disk)"
+                      >
+                        ×
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {selectedFolder && (
+              <div className="chat-project-pane">
+                <div className="chat-side-head">
+                  <span className="eyebrow">PROJECT CHATS · {folderName(selectedFolder)}</span>
+                  <span className="pane-count">{projectChats.length}</span>
                 </div>
-              );
-            })}
-          </div>
-
-          <div className="chat-side-head">
-            <span className="eyebrow">HISTORY</span>
-            <span className="pane-count">{chats.length}</span>
-          </div>
-          <p className="chat-side-hint">
-            Stored locally and replayed on boot. Click any conversation to reopen it.
-          </p>
-
-          <div className="chat-history">
-            {chats.length === 0 && (
-              <div className="empty-small">no conversations yet — ask your first question</div>
-            )}
-            {chats.map((entry) => {
-              const last = entry.messages[entry.messages.length - 1];
-              const live = entry.id === activeConvId;
-              return (
+                <p className="chat-side-hint">
+                  Only conversations scoped to this folder. Click one to open it.
+                </p>
                 <button
-                  key={entry.id}
                   type="button"
+                  className="chat-project-new"
+                  onClick={newProjectChat}
                   disabled={sending || folderBusy}
-                  className={`chat-conv ${entry.id === conversationId ? "chat-conv-active" : ""}`}
-                  onClick={() => {
-                    setConversationId(entry.id);
-                    setError(null);
-                  }}
                 >
-                  <div className="chat-conv-top">
-                    <span className="chat-conv-title">{entry.title}</span>
-                    <span className="chat-conv-time">{whenOf(entry.updatedAt)}</span>
-                  </div>
-                  <div className="chat-conv-preview">
-                    {last ? `${last.role === "user" ? "You" : "Board"}: ${last.text}` : "empty"}
-                  </div>
-                  <div className="chat-conv-meta">
-                    <span>
-                      {entry.messages.length} message{entry.messages.length === 1 ? "" : "s"}
-                      {entry.folder ? ` · ${folderName(entry.folder)}` : ""}
-                    </span>
-                    {live && <span className="chat-running-tag">● working</span>}
-                  </div>
+                  ＋ NEW CHAT IN THIS PROJECT
                 </button>
-              );
-            })}
+                <div className="chat-project-chats">
+                  {projectChats.length === 0 && (
+                    <div className="empty-small">no chats in this project yet — ask below</div>
+                  )}
+                  {projectChats.map(renderConversation)}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="chat-general">
+            <div className="chat-side-head">
+              <span className="eyebrow">GENERAL CHATS</span>
+              <span className="pane-count">{generalChats.length}</span>
+            </div>
+            <p className="chat-side-hint">
+              Only chats with no project folder. Project chats are listed under their folder.
+            </p>
+            <div className="chat-history">
+              {generalChats.length === 0 && (
+                <div className="empty-small">no general chats yet — ask your first question</div>
+              )}
+              {generalChats.map(renderConversation)}
+            </div>
           </div>
 
           <div className="chat-side-foot">
@@ -499,10 +621,13 @@ export function ChatModal({
           <header className="chat-thread-head">
             <div className="chat-thread-title">
               <span className="eyebrow">CONVERSATION</span>
-              <b>{conversation ? conversation.title : "New conversation"}</b>
+              <b>{conversation ? conversation.title : selectedFolder ? `New chat · ${folderName(selectedFolder)}` : "New general chat"}</b>
             </div>
             <div className="chat-thread-tags">
               <span className="tag tag-mint">whole board</span>
+              <span className={`tag ${thinkOn ? "tag-mint" : "tag-quiet"}`}>
+                {thinkOn ? "thinking mode" : "quick mode"}
+              </span>
               {shownFolder && (
                 <span className="tag chat-folder-tag" title={shownFolder}>
                   build · {folderName(shownFolder)}
@@ -517,25 +642,27 @@ export function ChatModal({
             {showEmpty && (
               <div className="chat-empty">
                 <div className="chat-empty-mark">CADO CHAT</div>
-                <h3>{selectedFolder ? "Build something in this folder" : "Ask the board anything"}</h3>
+                <h3>{selectedFolder ? "Build something in this project folder" : "Ask the board anything"}</h3>
                 {selectedFolder ? (
                   <>
                     <p>
                       The board has scoped <code>list_files</code>, <code>read_file</code> and{" "}
-                      <code>write_file</code> tools for this folder. Ask for a game, app or page
-                      and CPU0 dispatches chips that write real files here.
+                      <code>write_file</code> tools for this project folder. Chats started here stay
+                      under <b>{folderName(selectedFolder)}</b>; general chats stay in the bottom-left
+                      list.
                     </p>
                     <div className="chat-empty-folder" title={selectedFolder}>
-                      <span className="eyebrow">BUILD TARGET</span>
+                      <span className="eyebrow">BUILD TARGET · PROJECT</span>
                       <b>{selectedFolder}</b>
                     </div>
                   </>
                 ) : (
                   <p>
                     Your prompt enters as a goal: BIOS breaks it down, CPU0 dispatches at most two
-                    units per cycle to the chips, and CPU0 synthesises one clean answer. Follow-ups
-                    hand the conversation so far to BIOS as context. Pick a folder under{" "}
-                    <b>Folders</b> to have the board build real files.
+                    units per cycle to the chips, and CPU0 synthesises one clean answer. With{" "}
+                    <b>thinking mode</b> on, the board researches, plans, acts, critiques and retries
+                    until the criteria pass — every step is kept on the reply. Pick a project folder
+                    above to build real files and keep those chats scoped to it.
                   </p>
                 )}
                 <div className="chat-suggest">
@@ -572,7 +699,7 @@ export function ChatModal({
                       <span>{timeOf(message.at)}</span>
                       {message.folder && (
                         <span className="chat-msg-folder" title={message.folder}>
-                          build → {folderName(message.folder)}
+                          project → {folderName(message.folder)}
                         </span>
                       )}
                     </div>
@@ -609,12 +736,25 @@ export function ChatModal({
                         </div>
                       </div>
                     )}
+                    {message.think && message.think.steps.length > 0 && (
+                      <ThinkPanel
+                        think={message.think}
+                        open={false}
+                        label={message.think.mode === "quick" ? "QUICK RUN TRACE" : "THINKING TRACE"}
+                        className="chat-think-trace"
+                      />
+                    )}
                     <div className="chat-msg-meta">
                       <span
                         className={`pill pill-goal-${message.status === "error" ? "error" : "done"}`}
                       >
                         {message.status === "error" ? "failed" : "answered"}
                       </span>
+                      {message.think && (
+                        <span className={`chat-think-tag ${message.think.mode === "quick" ? "chat-think-tag-quick" : ""}`}>
+                          {message.think.mode === "quick" ? "quick" : "thinking"}
+                        </span>
+                      )}
                       {message.cycles ? <span>attempts {message.cycles}</span> : null}
                       {typeof message.tokens === "number" ? (
                         <span>{message.tokens.toLocaleString()} tok</span>
@@ -672,6 +812,11 @@ export function ChatModal({
                       </span>
                       <b className="chat-elapsed">{elapsed.toFixed(1)}s</b>
                     </div>
+                    <div className="chat-pending-sub">
+                      {thinkOn
+                        ? "thinking mode · research → plan → act → critique → refine → retry until criteria pass"
+                        : "quick mode · one pass without critic retries"}
+                    </div>
                     {thinkLabel && <div className="chat-pending-sub">{thinkLabel}</div>}
                     <div className="chat-pending-sub">
                       {lastMessage?.role === "user"
@@ -681,6 +826,14 @@ export function ChatModal({
                         : "waking the board…"}
                     </div>
                   </div>
+                  {thinkNow && thinkNow.steps.length > 0 && (
+                    <ThinkPanel
+                      think={thinkNow}
+                      open
+                      label="LIVE THINKING TRACE"
+                      className="chat-think-live"
+                    />
+                  )}
                 </div>
               </div>
             )}
@@ -694,7 +847,7 @@ export function ChatModal({
           )}
 
           <div className={`chat-folder-bar ${selectedFolder || runFolder ? "chat-folder-bar-on" : ""}`}>
-            <span className="chat-folder-bar-label">FOLDER</span>
+            <span className="chat-folder-bar-label">PROJECT</span>
             {selectedFolder ? (
               <>
                 <b title={selectedFolder}>{folderName(selectedFolder)}</b>
@@ -704,17 +857,17 @@ export function ChatModal({
                 <button
                   type="button"
                   className="chat-folder-bar-clear"
-                  onClick={clearFolder}
+                  onClick={leaveFolder}
                   disabled={locked || folderBusy}
-                  title="Clear the build folder (chat only, nothing written to disk)"
+                  title="Switch to a general chat (nothing written to disk)"
                 >
-                  chat only
+                  general chat
                 </button>
               </>
             ) : (
               <span className="chat-folder-bar-none">
-                none selected — chat answers without touching disk. Pick one under Folders to
-                build real files.
+                none selected — general chat, answers without touching disk. Pick a project folder to
+                build real files and keep its chats scoped to it.
               </span>
             )}
           </div>
@@ -741,7 +894,9 @@ export function ChatModal({
               placeholder={
                 locked
                   ? "Board is busy — wait for the current run to finish…"
-                  : "Ask the board anything…  (Enter to send · Shift+Enter for a new line)"
+                  : selectedFolder
+                    ? `Ask the board to build in ${folderName(selectedFolder)}…  (Enter to send · Shift+Enter for a new line)`
+                    : "Ask the board anything…  (Enter to send · Shift+Enter for a new line)"
               }
               disabled={locked}
               spellCheck={false}
@@ -756,8 +911,25 @@ export function ChatModal({
             </button>
           </form>
           <div className="chat-composer-foot">
-            <span>
-              Every prompt runs through the full board — BIOS → CPU0 → chips → synthesis.
+            <button
+              type="button"
+              className={`chat-think-toggle ${thinkOn ? "chat-think-toggle-on" : ""}`}
+              onClick={toggleThink}
+              disabled={locked}
+              aria-pressed={thinkOn}
+              title={
+                thinkOn
+                  ? "Thinking mode is on: research, plan, act, critique, refine and retry until criteria pass. Click for quick mode."
+                  : "Quick mode is on: one pass, no critic retries. Click to switch to thinking mode."
+              }
+            >
+              <span className="chat-think-toggle-led" />
+              {thinkOn ? "THINKING MODE · ON" : "THINKING MODE · OFF (QUICK)"}
+            </button>
+            <span className="chat-think-hint">
+              {thinkOn
+                ? "visible trace persisted on each reply · retries until the critic passes"
+                : "single attempt · no research/retry loop"}
             </span>
             <span>{draft.length > 0 ? `${draft.length.toLocaleString()} chars` : ""}</span>
           </div>

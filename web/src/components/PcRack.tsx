@@ -1,16 +1,20 @@
 import type { PcView } from "@shared/types";
 
 function pcStatus(pc: PcView): string {
-  if (pc.role === "main") return pc.state === "busy" ? "main · working" : "main · orchestrator";
+  if (pc.role === "main") return pc.state === "busy" ? "main server · working" : "main server · orchestrator";
+  if (pc.role === "sim") {
+    if (!pc.powered) return "sim PC · needs access";
+    return pc.state === "busy" ? "sim PC · busy" : "sim PC · online";
+  }
   if (!pc.online) return "offline";
   if (!pc.powered) return "needs access";
   return pc.state === "busy" ? "worker · busy" : "worker · ready";
 }
 
 /**
- * Slim rack under the board: one clickable card per PC. The main PC is always
- * present; LAN worker PCs appear as soon as they register. Clicking a card
- * opens that PC's motherboard view.
+ * Slim rack under the board: one clickable card per PC. The main server is
+ * always present; simulated PCs live in the network and LAN workers appear as
+ * soon as they register. Clicking a card opens that PC's motherboard view.
  */
 export function PcRack({ pcs, onOpen }: { pcs: PcView[]; onOpen: (id: string) => void }) {
   return (
@@ -23,7 +27,7 @@ export function PcRack({ pcs, onOpen }: { pcs: PcView[]; onOpen: (id: string) =>
             <button
               key={pc.id}
               type="button"
-              className={`pc-card pc-card-${pc.state}`}
+              className={`pc-card pc-card-${pc.state} pc-card-role-${pc.role}`}
               onClick={() => onOpen(pc.id)}
               title={`Open ${pc.name} motherboard`}
             >

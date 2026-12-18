@@ -243,6 +243,32 @@ export function AgentModal({
   );
 }
 
+function RailLinks({
+  entries,
+  empty,
+}: {
+  entries: { id: string; name: string; model: string }[];
+  empty: string;
+}) {
+  return (
+    <div className="power-links">
+      <span className="eyebrow">LINKED MOTHERBOARD COMPONENTS</span>
+      {entries.length > 0 ? (
+        <div className="power-link-list">
+          {entries.map((entry) => (
+            <span className="power-link-chip" key={entry.id} title={`${entry.name} · ${entry.model}`}>
+              <b>{entry.name}</b>
+              <i>{entry.model}</i>
+            </span>
+          ))}
+        </div>
+      ) : (
+        <div className="power-links-empty">{empty}</div>
+      )}
+    </div>
+  );
+}
+
 function GaugeRow({
   label,
   value,
@@ -279,6 +305,23 @@ export function PowerModal({
   const dry = snap.dryMode;
   const openaiRequests = openai?.requestsToday ?? 0;
   const openaiTokens = openai?.tokensToday ?? 0;
+  const railEntries = snap.agents
+    .filter((agent) => !agent.synthetic)
+    .map((agent) => {
+      const assignment = snap.assignments[agent.id] ?? "kado";
+      const model =
+        assignment === "kado"
+          ? snap.modelLabel.replace(/^Kado(?: Standard)? · /, "")
+          : assignment === "openai"
+            ? openai?.model ?? "OpenAI"
+            : assignment.startsWith("free:")
+              ? assignment.slice(5)
+              : assignment;
+      return { id: agent.id, name: agent.name, model, assignment };
+    });
+  const kadoLinked = railEntries.filter((entry) => entry.assignment === "kado");
+  const freeLinked = railEntries.filter((entry) => entry.assignment.startsWith("free:"));
+  const openaiLinked = railEntries.filter((entry) => entry.assignment === "openai");
 
   return (
     <Modal
@@ -310,6 +353,10 @@ export function PowerModal({
               55 RPM cap · 5 concurrent · 1,000 requests/day · 1,950,000 tokens/day. Resets at UTC
               midnight; live counters are in memory, history is in the NVMe archive.
             </div>
+            <RailLinks
+              entries={kadoLinked}
+              empty="No motherboard component is routed to Kado — pick one in the routing table below."
+            />
           </section>
 
           <section className="power-card">
@@ -349,6 +396,15 @@ export function PowerModal({
               </div>
             )}
             {freePool.lastError && <div className="bay-error">{freePool.lastError}</div>}
+            <RailLinks
+              entries={[
+                ...freeLinked,
+                ...(freePool.enabled
+                  ? [{ id: "sub-hub", name: "SUB hub", model: `${freePool.models.length} keyless models` }]
+                  : []),
+              ]}
+              empty="No motherboard component uses a free-pool model yet — route one in the table."
+            />
           </section>
 
           <section className="power-card">
@@ -380,6 +436,10 @@ export function PowerModal({
                 stays on the local server.
               </div>
             )}
+            <RailLinks
+              entries={openaiLinked}
+              empty="No motherboard component is routed to OpenAI — optional and dormant until a key is set."
+            />
           </section>
         </div>
 

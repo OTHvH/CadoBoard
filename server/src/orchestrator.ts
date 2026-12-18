@@ -16,11 +16,13 @@ import type {
   OffersView,
   OpenAiView,
   PcComponentView,
+  PcRole,
   PcView,
   ServerEvent,
   Snapshot,
   SubagentCall,
   SubagentView,
+  ThinkMode,
   ThinkPhase,
   ThinkStep,
   ThinkView,
@@ -93,6 +95,132 @@ async function writeJsonMap(path: string, map: Record<string, string>): Promise<
   await mkdir(dirname(path), { recursive: true });
   await writeFile(path, JSON.stringify(map, null, 2), "utf8");
 }
+
+/**
+ * Default routing for motherboard components so the main board is not one
+ * model repeated everywhere: CPU0, BIOS and NIC (live web lookup) stay on the
+ * primary Kado rail, while the other chips run distinct keyless free models.
+ * Any operator override in workspace/agent-models.json still wins.
+ */
+const DEFAULT_FREE_SLOTS: Record<string, number> = {
+  ram: 0,
+  gpu: 1,
+  psu: 2,
+  clock: 4,
+  chipset: 5,
+};
+
+function defaultFreeAssignment(agentId: string): string | undefined {
+  if (!config.free.enabled || config.free.models.length === 0) return undefined;
+  const slot = DEFAULT_FREE_SLOTS[agentId];
+  if (slot === undefined) return undefined;
+  const model = config.free.models[slot % config.free.models.length];
+  return model ? `free:${model}` : undefined;
+}
+
+/** Case-insensitive on Windows; ignores trailing slashes on every platform. */
+function folderKey(path?: string): string {
+  const clean = (path ?? "").trim().replace(/[\\/]+$/, "");
+  return process.platform === "win32" ? clean.toLowerCase() : clean;
+}
+
+interface SimPcComponentDef {
+  id: string;
+  role: ComponentRole;
+  name: string;
+  freeSlot: number;
+  note?: string;
+}
+
+interface SimPcDef {
+  id: string;
+  name: string;
+  host: string;
+  platform: string;
+  components: SimPcComponentDef[];
+}
+
+/**
+ * Extra PCs living inside the simulation, wired to the main board (the main
+ * server) in the zoomable network view. They are simulated nodes with their
+ * own motherboards and mirrored free-model components — not LAN workers.
+ */
+const SIM_PCS: SimPcDef[] = [
+  {
+    id: "sim_builder",
+    name: "Builder Node",
+    host: "sim://builder",
+    platform: "simulated · build workstation",
+    components: [
+      { id: "cpu", role: "cpu", name: "CPU", freeSlot: 3 },
+      { id: "ram", role: "ram", name: "RAM", freeSlot: 4 },
+      { id: "gpu", role: "gpu", name: "GPU", freeSlot: 6 },
+      { id: "nic", role: "nic", name: "NIC", freeSlot: 7 },
+      { id: "psu", role: "psu", name: "PSU", freeSlot: 8 },
+    ],
+  },
+  {
+    id: "sim_research",
+    name: "Research Node",
+    host: "sim://research",
+    platform: "simulated · lookup workstation",
+    components: [
+      { id: "cpu", role: "cpu", name: "CPU", freeSlot: 9 },
+      { id: "ram", role: "ram", name: "RAM", freeSlot: 10 },
+      { id: "nic", role: "nic", name: "NIC", freeSlot: 5, note: "sim lookup" },
+      { id: "psu", role: "psu", name: "PSU", freeSlot: 0 },
+    ],
+  },
+  {
+    id: "sim_archive",
+    name: "Archive Node",
+    host: "sim://archive",
+    platform: "simulated · storage and recall",
+    components: [
+      { id: "cpu", role: "cpu", name: "CPU", freeSlot: 1 },
+      { id: "ram", role: "ram", name: "RAM", freeSlot: 2 },
+      { id: "gpu", role: "gpu", name: "GPU", freeSlot: 4 },
+      { id: "psu", role: "psu", name: "PSU", freeSlot: 3 },
+    ],
+  },
+  {
+    id: "sim_render",
+    name: "Render Node",
+    host: "sim://render",
+    platform: "simulated · visual output",
+    components: [
+      { id: "gpu-a", role: "gpu", name: "GPU A", freeSlot: 5 },
+      { id: "gpu-b", role: "gpu", name: "GPU B", freeSlot: 6 },
+      { id: "cpu", role: "cpu", name: "CPU", freeSlot: 7 },
+      { id: "ram", role: "ram", name: "RAM", freeSlot: 8 },
+      { id: "psu", role: "psu", name: "PSU", freeSlot: 9 },
+    ],
+  },
+  {
+    id: "sim_test",
+    name: "Test Bench",
+    host: "sim://test",
+    platform: "simulated · verification node",
+    components: [
+      { id: "cpu", role: "cpu", name: "CPU", freeSlot: 10 },
+      { id: "ram", role: "ram", name: "RAM", freeSlot: 0 },
+      { id: "nic", role: "nic", name: "NIC", freeSlot: 1 },
+      { id: "psu", role: "psu", name: "PSU", freeSlot: 2 },
+    ],
+  },
+  {
+    id: "sim_edge",
+    name: "Edge Node",
+    host: "sim://edge",
+    platform: "simulated · lightweight relay",
+    components: [
+      { id: "cpu", role: "cpu", name: "CPU", freeSlot: 2 },
+      { id: "ram", role: "ram", name: "RAM", freeSlot: 3 },
+      { id: "nic", role: "nic", name: "NIC", freeSlot: 4 },
+      { id: "psu", role: "psu", name: "PSU", freeSlot: 5 },
+    ],
+  },
+];
 
 /**
  * Goals that benefit from a live public-web research step before planning:
@@ -321,7 +449,49 @@ export class Simulation {
       errors,
       ...(activeGoal ? { currentTask: short(this.goal!.text, 120) } : {}),
     };
-    return [main, ...this.workerHub.view()];
+    return [main, ...this.simulatedPcs(), ...this.workerHub.view()];
+  }
+
+  /** Simulated PCs wired to the main board inside the zoomable simulation. */
+  private simulatedPcs(): PcView[] {
+    const pool = config.free.models;
+    const freeOn = config.free.enabled && pool.length > 0;
+    const now = Date.now();
+    return SIM_PCS.map((def) => {
+      const components: PcComponentView[] = def.components.map((component) => {
+        const model = pool.length > 0
+          ? pool[component.freeSlot % pool.length]
+          : "(no free model)";
+        return {
+          id: component.id,
+          role: component.role,
+          name: component.name,
+          model: model === "(no free model)" ? model : `free · ${model}`,
+          provider: "free" as const,
+          access: freeOn,
+          accessLabel: freeOn ? "keyless · free pool" : "free pool disabled",
+          state: freeOn ? ("ready" as const) : ("missing" as const),
+          ...(component.note ? { note: component.note } : {}),
+        };
+      });
+      const powered = components.length > 0 && components.every((component) => component.access);
+      return {
+        id: def.id,
+        name: def.name,
+        role: "sim" as PcRole,
+        simulated: true,
+        host: def.host,
+        platform: def.platform,
+        state: powered ? "online" : "incomplete",
+        online: true,
+        powered,
+        lastSeen: now,
+        components,
+        tasks: 0,
+        tokens: 0,
+        errors: 0,
+      };
+    });
   }
 
   /* --------------------------- free-tier offers --------------------------- */
@@ -667,7 +837,7 @@ export class Simulation {
     const stored = this.assignments[agentId];
     if (stored) return stored;
     if (config.openai.enabled && config.openai.chips.includes(agentId)) return "openai";
-    return "kado";
+    return defaultFreeAssignment(agentId) ?? "kado";
   }
 
   private effectiveAssignments(): Record<string, string> {
@@ -929,21 +1099,42 @@ export class Simulation {
 
   /* ------------------------------- chat ------------------------------- */
 
+  private cloneThink(think: ThinkView): ThinkView {
+    return {
+      ...think,
+      criteria: [...think.criteria],
+      steps: think.steps.map((step) => ({ ...step })),
+    };
+  }
+
   private cloneConversation(conversation: ChatConversation): ChatConversation {
     return {
       ...conversation,
       messages: conversation.messages.map((message) => ({
         ...message,
         ...(message.files ? { files: [...message.files] } : {}),
+        ...(message.think ? { think: this.cloneThink(message.think) } : {}),
       })),
     };
   }
 
-  /** Newest conversation first, deep-copied for snapshots and wire events. */
-  private chatViews(): ChatConversation[] {
-    return [...this.chats]
-      .sort((a, b) => b.updatedAt - a.updatedAt)
-      .map((conversation) => this.cloneConversation(conversation));
+  /**
+   * Newest conversation first, deep-copied for snapshots and wire events.
+   * With a folder argument: undefined = every chat, "" = only general chats,
+   * a path = only that project's chats.
+   */
+  chatViews(folderFilter?: string): ChatConversation[] {
+    const sorted = [...this.chats].sort((a, b) => b.updatedAt - a.updatedAt);
+    const scoped =
+      folderFilter === undefined
+        ? sorted
+        : folderFilter.trim() === ""
+          ? sorted.filter((conversation) => !conversation.folder)
+          : sorted.filter(
+              (conversation) =>
+                folderKey(conversation.folder) === folderKey(folderFilter),
+            );
+    return scoped.map((conversation) => this.cloneConversation(conversation));
   }
 
   private chatHistory(conversation: ChatConversation, maxMessages = 10): string {
@@ -988,6 +1179,7 @@ export class Simulation {
     conversationId: string | undefined,
     rawMessage: string,
     rawFolder?: string,
+    rawThinking?: boolean,
   ): Promise<{ ok: boolean; conversation?: ChatConversation; message?: ChatMessage; reason?: string }> {
     const text = rawMessage.trim();
     if (!text) return { ok: false, reason: "empty message" };
@@ -1017,6 +1209,9 @@ export class Simulation {
     if (!this.booted) return { ok: false, reason: "board is still booting" };
 
     const history = conversation ? this.chatHistory(conversation) : "";
+    const thinking =
+      rawThinking !== undefined ? rawThinking : (conversation?.thinking ?? true);
+    const thinkMode: ThinkMode = thinking ? "think" : "quick";
     const now = Date.now();
     if (!conversation) {
       conversation = {
@@ -1025,13 +1220,14 @@ export class Simulation {
         createdAt: now,
         updatedAt: now,
         ...(folder ? { folder: folder.path } : {}),
+        thinking,
         messages: [],
       };
       this.chats.unshift(conversation);
-    } else if (folder) {
-      conversation.folder = folder.path;
     } else {
-      delete conversation.folder;
+      if (folder) conversation.folder = folder.path;
+      else delete conversation.folder;
+      conversation.thinking = thinking;
     }
     const activeConversation = conversation;
     const scoped = folder ? new ScopedFolder(folder.path) : undefined;
@@ -1053,8 +1249,9 @@ export class Simulation {
       round: 0,
       startedAt: now,
       think: {
+        mode: thinkMode,
         attempts: 0,
-        maxAttempts: config.think.maxAttempts,
+        maxAttempts: thinking ? config.think.maxAttempts : 1,
         score: 0,
         criteria: [],
         steps: [],
@@ -1107,6 +1304,7 @@ export class Simulation {
           error: goal.error,
           ...(folder ? { folder: folder.path } : {}),
           ...(wroteFiles ? { files: [...files] } : {}),
+          ...(goal.think ? { think: this.cloneThink(goal.think) } : {}),
         };
         activeConversation.messages.push(reply);
         activeConversation.updatedAt = at;
@@ -1125,8 +1323,27 @@ export class Simulation {
     return {
       ok: true,
       conversation: this.cloneConversation(activeConversation),
-      message: { ...reply },
+      message: {
+        ...reply,
+        ...(reply.files ? { files: [...reply.files] } : {}),
+        ...(reply.think ? { think: this.cloneThink(reply.think) } : {}),
+      },
     };
+  }
+
+  /** Remember the Board Chat thinking toggle on a conversation. */
+  async setChatThinking(
+    conversationId: string,
+    thinking: boolean,
+  ): Promise<{ ok: boolean; conversation?: ChatConversation; reason?: string }> {
+    const id = (conversationId ?? "").trim();
+    const conversation = this.chats.find((entry) => entry.id === id);
+    if (!conversation) return { ok: false, reason: `no such conversation: ${id}` };
+    conversation.thinking = !!thinking;
+    conversation.updatedAt = Date.now();
+    await this.chatStore.save(conversation);
+    this.emitChat(conversation);
+    return { ok: true, conversation: this.cloneConversation(conversation) };
   }
 
   /* ------------------------------ goal ------------------------------ */
@@ -1144,6 +1361,7 @@ export class Simulation {
       round: 0,
       startedAt: Date.now(),
       think: {
+        mode: "think",
         attempts: 0,
         maxAttempts: config.think.maxAttempts,
         score: 0,
@@ -1189,6 +1407,7 @@ export class Simulation {
 
     const think: ThinkView =
       goal.think ?? {
+        mode: "think",
         attempts: 0,
         maxAttempts: config.think.maxAttempts,
         score: 0,
@@ -1196,7 +1415,10 @@ export class Simulation {
         steps: [],
       };
     goal.think = think;
-    const maxAttempts = think.maxAttempts;
+    const mode: ThinkMode = think.mode ?? "think";
+    think.mode = mode;
+    const maxAttempts = mode === "quick" ? 1 : Math.max(1, Math.min(config.think.maxAttempts, think.maxAttempts || config.think.maxAttempts));
+    think.maxAttempts = maxAttempts;
 
     const step = (
       phase: ThinkPhase,
@@ -1246,8 +1468,8 @@ export class Simulation {
 
     let notes: string[] = [];
     let researchCalls = 0;
-    let needsResearch = config.think.research && needsResearchFor(goal.text);
     let pendingResult = "";
+    const researchWorthy = needsResearchFor(goal.text);
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       think.attempts = attempt;
@@ -1256,7 +1478,27 @@ export class Simulation {
       this.emitGoal(goal);
       this.log("info", `thinking attempt ${attempt}/${maxAttempts}`);
 
-      if (needsResearch && researchCalls < config.think.researchCallsPerRun) {
+      if (attempt > 1) {
+        step(
+          "retry",
+          `Retry ${attempt}/${maxAttempts}: back to work on the critic's gaps`,
+          think.critique ?? "the previous attempt was not verified yet",
+        );
+      }
+
+      const retryNeedsResearch =
+        attempt > 1 &&
+        /current|latest|recent|up.to.date|verify|check|source|sources|search|look ?up|today|price|live|docs?/i.test(
+          `${think.critique ?? ""} ${goal.text}`,
+        );
+      const wantsResearch =
+        mode === "think" &&
+        config.think.research &&
+        researchCalls < config.think.researchCallsPerRun &&
+        (attempt === 1 ? researchWorthy : researchWorthy || retryNeedsResearch);
+
+      if (wantsResearch) {
+        researchCalls += 1;
         const query =
           attempt === 1
             ? goal.text
@@ -1270,8 +1512,6 @@ export class Simulation {
             entry.detail = short(answer, 500);
             entry.tokens = Math.max(0, this.totalAgentTokens() - researchBefore);
           }
-          researchCalls += 1;
-          needsResearch = false;
           this.emitGoal(goal);
         } catch (error) {
           const entry = think.steps[think.steps.length - 1];
@@ -1287,17 +1527,21 @@ export class Simulation {
       const next = await this.plan(attempt, queue, folder);
       step(
         "plan",
-        `Attempt ${attempt}: dispatch ${next.length} unit(s)`,
+        `Attempt ${attempt}: plan ${next.length} unit(s)`,
         next.map((item) => `${item.agent}: ${item.title}`).join(" · "),
       );
 
       const tokensBefore = this.totalAgentTokens();
       await Promise.all(next.map((item) => this.dispatch(item, attempt, folder)));
       const spent = Math.max(0, this.totalAgentTokens() - tokensBefore);
+      step(
+        "act",
+        `Attempt ${attempt}: ${next.length} unit(s) ran`,
+        next.map((item) => `${item.agent}: ${short(item.title, 48)}`).join(" · "),
+        { tokens: spent },
+      );
       this.blackboard.set("think:attempt", String(attempt), "cpu");
       notes = this.blackboard.notes();
-      const actEntry = think.steps[think.steps.length - 1];
-      if (actEntry) actEntry.tokens = spent;
 
       const verdict = await this.critique(attempt, notes, think.criteria, folder);
       think.score = verdict.score;
@@ -1370,14 +1614,6 @@ export class Simulation {
           fresh.map((item) => `${item.agent}: ${short(item.brief, 140)}`).join(" · "),
         );
         queue.push(...fresh);
-        if (
-          researchCalls < config.think.researchCallsPerRun &&
-          /current|latest|recent|up.to.date|verify|search|look ?up|source|today|price/i.test(
-            [verdict.critique, ...gaps].join(" "),
-          )
-        ) {
-          needsResearch = true;
-        }
       } else if (queue.every((entry) => entry.done)) {
         break;
       }
@@ -1388,14 +1624,21 @@ export class Simulation {
       pendingResult ||
       this.blackboard.notes().slice(-1)[0] ||
       "Attempt budget exhausted before the board could verify the goal.";
-    step("stop", "Attempt budget exhausted", short(goal.result, 240), {
-      verdict: "fail",
-      score: think.score,
-    });
+    step(
+      "stop",
+      mode === "quick" ? "Quick mode — single attempt reported" : "Attempt budget exhausted",
+      short(goal.result, 240),
+      {
+        verdict: "fail",
+        score: think.score,
+      },
+    );
     this.emitGoal(goal);
     this.log(
       "warn",
-      `attempt budget exhausted after ${think.attempts}/${maxAttempts} — reporting unverified result`,
+      mode === "quick"
+        ? "quick mode finished after one attempt — reporting unverified result"
+        : `attempt budget exhausted after ${think.attempts}/${maxAttempts} — reporting unverified result`,
     );
   }
 

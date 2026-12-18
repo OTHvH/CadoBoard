@@ -88,6 +88,7 @@ export function PcModal({
   onOpenOffers: () => void;
 }) {
   const main = pc.role === "main";
+  const sim = pc.role === "sim";
   const components = [...pc.components].sort(
     (a, b) => SLOT_ORDER.indexOf(a.role) - SLOT_ORDER.indexOf(b.role),
   );
@@ -97,12 +98,20 @@ export function PcModal({
 
   return (
     <Modal
-      eyebrow={`${main ? "MAIN PC" : "WORKER PC"} · ${pc.id}`}
+      eyebrow={
+        main
+          ? `MAIN SERVER · ${pc.id}`
+          : sim
+            ? `SIMULATED PC · ${pc.id}`
+            : `WORKER PC · ${pc.id}`
+      }
       title={pc.name}
       subtitle={
         main
-          ? "The control plane: BIOS → CPU0 → chips → synthesis, with the PSU, free pool and folder tools on this machine."
-          : "A server-like executor on your LAN. The main PC queues units here; this PC runs them with its own local models."
+          ? "The main server: BIOS → CPU0 → chips → synthesis, with the PSU, free pool, project chats and folder tools on this machine."
+          : sim
+            ? "A simulated PC wired to the main server inside the simulation. It has its own motherboard view with mirrored free-pool components — not a LAN worker."
+            : "A server-like executor on your LAN. The main PC queues units here; this PC runs them with its own local models."
       }
       onClose={onClose}
       size="lg"
@@ -114,7 +123,7 @@ export function PcModal({
         </span>
         <span className="tag">{pc.host}</span>
         {pc.platform && <span className="tag">{pc.platform}</span>}
-        <span className="tag">{main ? "orchestrator" : `last seen ${timeAgo(pc.lastSeen)}`}</span>
+        <span className="tag">{main ? "orchestrator" : sim ? "connected to main server" : `last seen ${timeAgo(pc.lastSeen)}`}</span>
       </div>
 
       <div className="metric-cards pc-metrics">
@@ -151,7 +160,9 @@ export function PcModal({
           {missing.map((component) => component.name).join(", ")}.{" "}
           {main
             ? "Route them to a keyless free model below, or add the provider key to .env on this PC and restart."
-            : "Enable the free pool on that worker PC (FREE_ENABLED=1) or give it its own provider key, then restart it."}{" "}
+            : sim
+              ? "Enable the keyless free pool (FREE_ENABLED=1) on the main server so simulated PC components have access."
+              : "Enable the free pool on that worker PC (FREE_ENABLED=1) or give it its own provider key, then restart it."}{" "}
           <button type="button" className="link-btn" onClick={onOpenOffers}>
             Browse free access offers →
           </button>
@@ -160,11 +171,15 @@ export function PcModal({
 
       <div className="pc-board">
         <div className="pc-board-label">
-          <span className="eyebrow">MOTHERBOARD · {main ? "MAIN" : "WORKER"}</span>
+          <span className="eyebrow">
+            MOTHERBOARD · {main ? "MAIN SERVER" : sim ? "SIMULATED PC" : "WORKER"}
+          </span>
           <span className="pc-board-hint">
             {main
-              ? "Every slot must have access for the PC to be on. Changes apply from the next call."
-              : "Reported by the worker PC · keys never leave that machine."}
+              ? "Every slot must have access for the main server to be fully on. Changes apply from the next call."
+              : sim
+                ? "Simulated node wired to the main server · components mirror keyless free-pool models."
+                : "Reported by the worker PC · keys never leave that machine."}
           </span>
         </div>
         <div className="pc-slots">

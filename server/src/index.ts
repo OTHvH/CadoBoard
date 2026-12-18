@@ -42,23 +42,37 @@ app.post("/api/goal", async (request, reply) => {
 
 app.post("/api/chat", async (request, reply) => {
   const body = request.body as
-    | { conversationId?: string; message?: string; folder?: string | null }
+    | { conversationId?: string; message?: string; folder?: string | null; thinking?: boolean }
     | undefined;
-  // An explicit `folder` (even empty string to clear it) sets the build target;
-  // omitting the field keeps the conversation's current folder.
+  // An explicit `folder` (even empty string to clear it) sets the build target
+  // (the project chat scope); omitting the field keeps the conversation's folder.
   const hasFolder = !!body && Object.prototype.hasOwnProperty.call(body, "folder");
+  const hasThinking = !!body && Object.prototype.hasOwnProperty.call(body, "thinking");
   const result = await sim.chat(
     body?.conversationId ? String(body.conversationId) : undefined,
     String(body?.message ?? ""),
     hasFolder ? String(body?.folder ?? "") : undefined,
+    hasThinking ? body?.thinking !== false : undefined,
   );
   if (!result.ok) return reply.code(409).send(result);
   return result;
 });
 
-app.get("/api/chats", async () => {
-  const state = sim.snapshot();
-  return { chats: state.chats, active: state.chatActive };
+app.post("/api/chat-mode", async (request, reply) => {
+  const body = request.body as { conversationId?: string; thinking?: boolean } | undefined;
+  const result = await sim.setChatThinking(
+    String(body?.conversationId ?? ""),
+    body?.thinking !== false,
+  );
+  if (!result.ok) return reply.code(409).send(result);
+  return result;
+});
+
+app.get("/api/chats", async (request) => {
+  const query = request.query as { folder?: string } | undefined;
+  const scope =
+    query && query.folder !== undefined ? String(query.folder) : undefined;
+  return { chats: sim.chatViews(scope), active: sim.snapshot().chatActive };
 });
 
 app.get("/api/folders", async () => ({ folders: sim.foldersView() }));
