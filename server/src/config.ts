@@ -79,6 +79,8 @@ export const config = {
     agentModels: resolve(ROOT, "workspace", "agent-models.json"),
     /** Local persisted chat history (append-only conversation snapshots). */
     chatLog: resolve(ROOT, "archive", "chats.jsonl"),
+    /** Recent local build folders chosen in Board Chat. */
+    folders: resolve(ROOT, "workspace", "folders.json"),
   },
 
   /**

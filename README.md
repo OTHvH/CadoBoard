@@ -64,7 +64,17 @@ Click **CHAT** in the top bar (the badge counts saved conversations) to open the
 - **Structured replies** — answered/failed pill, cycle count, tokens, elapsed time, model label, `copy`, and `open run ↗` to jump to the archive.
 - **No double popup** — chat runs do not trigger the standalone goal-complete popup; the answer already lands in the thread. A new chat or follow-up waits while the board is busy with another run.
 - **Keyboard-friendly** — `Esc` closes the popup, the composer keeps focus, and a new chat offers starter suggestions.
-- **API** — `POST /api/chat` with `{ "conversationId"?: "chat_…", "message": "…" }`; `GET /api/chats` returns saved conversations and any active run. If `conversationId` is omitted, a new conversation starts.
+- **API** — `POST /api/chat` accepts `message`, optional `conversationId`, and optional `folder`; `GET /api/chats` returns saved conversations and any active run. Omitting `conversationId` starts a new conversation. Omitting `folder` keeps the conversation's target; passing `""` clears it.
+
+#### Build in a local folder
+
+1. In **CHAT → Folders**, enter a full path such as `C:\Users\you\Projects\my-game` and click **Use**. CadoBoard creates the folder if needed.
+2. Send a prompt such as “Build a playable tic-tac-toe game in a single HTML file.” The chips can list, read, and write project files in that folder. The reply lists the files actually written and can tell you how to open them.
+3. Keep chatting to revise the same project, switch to another recent folder, or choose **chat only** to send the next prompt without project access.
+
+Recent folders are saved in `workspace/folders.json`; the conversation remembers the target used on its last prompt. **Live builds can overwrite project files.** Prompts and project text the chips read may be sent to the configured model providers. CadoBoard writes files; it does not install dependencies or run generated code. Dry mode produces local starter templates and skips files that already exist.
+
+`POST /api/folder` with `{"path":"…"}` selects and remembers a folder. `GET /api/folders` lists recent folders, and `DELETE /api/folder` with `{"path":"…"}` forgets one without changing its files.
 
 ### Goal bar and mission control
 

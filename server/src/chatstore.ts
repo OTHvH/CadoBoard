@@ -4,7 +4,13 @@ import { dirname } from "node:path";
 import type { ChatConversation, ChatMessage } from "../../shared/types.ts";
 
 function cloneConversation(conversation: ChatConversation): ChatConversation {
-  return { ...conversation, messages: conversation.messages.map((message) => ({ ...message })) };
+  return {
+    ...conversation,
+    messages: conversation.messages.map((message) => ({
+      ...message,
+      ...(message.files ? { files: [...message.files] } : {}),
+    })),
+  };
 }
 
 function validMessage(value: unknown): value is ChatMessage {
@@ -58,7 +64,10 @@ export class ChatStore {
           if (!validConversation(parsed)) continue;
           latest.set(parsed.id, {
             ...parsed,
-            messages: parsed.messages.map((message) => ({ ...message })),
+            messages: parsed.messages.map((message) => ({
+              ...message,
+              ...(message.files ? { files: [...message.files] } : {}),
+            })),
           });
         } catch {
           // A torn trailing line from a hard shutdown is skipped.

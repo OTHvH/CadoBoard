@@ -1,4 +1,5 @@
 import { config } from "./config.ts";
+import { dryScaffold } from "./scaffold.ts";
 import { sleep } from "./util.ts";
 
 export type ProviderName = "kado" | "openai" | "free";
@@ -232,6 +233,35 @@ function dryAnswer(opts: ChatOptions): { text: string; toolCalls: ToolCall[] } {
 
   if (opts.purpose === "bios") {
     const goal = String(meta.goal ?? "the operator goal");
+    const folder = meta.folder === true;
+    if (folder) {
+      return {
+        text: JSON.stringify({
+          summary: `Local scaffold plan for "${goal}"`,
+          tasks: [
+            {
+              id: "t1",
+              title: "Scaffold index.html",
+              agent: "gpu",
+              brief: `Create index.html — the page structure and UI shell for: ${goal}. Use write_file.`,
+            },
+            {
+              id: "t2",
+              title: "Implement app.js",
+              agent: "chipset",
+              brief: `Create app.js — the working interactive logic for: ${goal}. Use write_file.`,
+            },
+            {
+              id: "t3",
+              title: "Add style.css and README.md",
+              agent: "ram",
+              brief: `Create style.css and README.md for: ${goal}. Use write_file.`,
+            },
+          ],
+        }),
+        toolCalls: [],
+      };
+    }
     return {
       text: JSON.stringify({
         summary: `Goal parsed and mapped onto the board: ${goal}`,
@@ -283,12 +313,25 @@ function dryAnswer(opts: ChatOptions): { text: string; toolCalls: ToolCall[] } {
     const round = Number(meta.round ?? 1);
     const notes: string[] = meta.notes ?? [];
     const done = round >= 2 || notes.length >= 3;
+    const folder = meta.folder === true;
+    const buildFiles: string[] = Array.isArray(meta.buildFiles) ? meta.buildFiles.map(String) : [];
+    let result = done
+      ? `Board consensus after ${round} cycle(s): ${notes.slice(-3).join(" / ")}`
+      : "Synthesis incomplete; another cycle is required.";
+    if (done && folder) {
+      if (buildFiles.length > 0) {
+        const entry = buildFiles.includes("index.html")
+          ? " Open index.html in a browser to try it."
+          : "";
+        result = `Dry mode wrote starter files: ${buildFiles.join(", ")}.${entry} Existing files were skipped.`;
+      } else {
+        result = "Dry mode can create starter files in a new folder. It cannot edit an existing project.";
+      }
+    }
     return {
       text: JSON.stringify({
         done,
-        result: done
-          ? `Board consensus after ${round} cycle(s): ${notes.slice(-3).join(" / ")}`
-          : "Synthesis incomplete; another cycle is required.",
+        result,
         rationale: done ? "All dispatched units reported back." : "More evidence needed.",
       }),
       toolCalls: [],
@@ -323,6 +366,34 @@ function dryAnswer(opts: ChatOptions): { text: string; toolCalls: ToolCall[] } {
           },
         },
       ],
+    };
+  }
+
+  // Folder build: dry mode writes deterministic local scaffold files via write_file.
+  const folder = meta.folder === true;
+  if (folder) {
+    const goalText = String(meta.goalText ?? meta.goal ?? meta.brief ?? "app");
+    if (step === 0) {
+      const scaffold = dryScaffold(goalText);
+      const filenames = meta.agent === "gpu" ? ["index.html"]
+        : meta.agent === "chipset" ? ["app.js"] : ["style.css", "README.md"];
+      const picked = scaffold.filter((file) => filenames.includes(file.path));
+      return {
+        text: "",
+        toolCalls: picked.map((file) => ({
+          id: `call_${Math.random().toString(36).slice(2, 8)}`,
+          name: "write_file",
+          args: { path: file.path, content: file.content },
+        })),
+      };
+    }
+    const written: string[] = Array.isArray(meta.folderFiles) ? meta.folderFiles.map(String) : [];
+    return {
+      text:
+        written.length > 0
+          ? `Done: ${written.join(", ")} written in the build folder.`
+          : "Done: build step complete.",
+      toolCalls: [],
     };
   }
 

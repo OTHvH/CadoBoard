@@ -8,6 +8,7 @@ import type {
   ChatActive,
   ChatConversation,
   ChatMessage,
+  FolderView,
   GoalView,
   LogEntry,
   LogLevel,
@@ -22,6 +23,7 @@ import { Blackboard } from "./blackboard.ts";
 import { Bus } from "./bus.ts";
 import { ChatStore } from "./chatstore.ts";
 import { config } from "./config.ts";
+import { FolderStore, ScopedFolder } from "./folders.ts";
 import { FreePool } from "./freepool.ts";
 import { BudgetError, Governor } from "./governor.ts";
 import { chat, LlmError, type ChatOptions, type ChatResult, type ProviderName } from "./llm.ts";
@@ -92,6 +94,7 @@ export class Simulation {
   private readonly rawEmit: (event: ServerEvent) => void;
   private readonly archive: ArchiveStore;
   private readonly chatStore: ChatStore;
+  private readonly folderStore: FolderStore;
   private readonly bus: Bus;
   private readonly governor: Governor;
   private readonly openaiGovernor: Governor;
@@ -130,6 +133,7 @@ export class Simulation {
     this.rawEmit = emit;
     this.archive = new ArchiveStore(config.dirs.archive);
     this.chatStore = new ChatStore(config.dirs.chatLog);
+    this.folderStore = new FolderStore(config.dirs.folders, config.root);
     this.blackboard = new Blackboard(() => {
       this.emitEvent({ type: "cache", cache: this.blackboard.list() });
     });
@@ -148,6 +152,7 @@ export class Simulation {
     await this.workspace.init();
     await this.archive.init();
     this.chats = await this.chatStore.load();
+    await this.folderStore.load();
     await this.loadSubagentRoster();
     this.assignments = await readJsonMap(config.dirs.agentModels);
     await this.reloadAgents(true);
@@ -189,6 +194,7 @@ export class Simulation {
       assignments: this.effectiveAssignments(),
       chats: this.chatViews(),
       chatActive: this.chatActive ? { ...this.chatActive } : null,
+      folders: this.folderStore.list(),
       board: this.board,
       goal: this.goal ? { ...this.goal } : null,
       cache: this.blackboard.list(),
@@ -235,9 +241,13 @@ export class Simulation {
     this.bus.dispose();
   }
 
-  /** Wait for queued archive / chat-history appends (used at shutdown). */
+  /** Wait for queued archive / chat-history / folder-list writes (shutdown). */
   async flush(): Promise<void> {
-    await Promise.all([this.archive.flush(), this.chatStore.flush()]);
+    await Promise.all([
+      this.archive.flush(),
+      this.chatStore.flush(),
+      this.folderStore.flush(),
+    ]);
   }
 
   private async bootSequence(): Promise<void> {
@@ -259,6 +269,13 @@ export class Simulation {
       this.log(
         "info",
         `chat history restored — ${this.chats.length} conversation${this.chats.length === 1 ? "" : "s"} from archive/chats.jsonl`,
+      );
+    }
+    const savedFolders = this.folderStore.list();
+    if (savedFolders.length > 0) {
+      this.log(
+        "info",
+        `build folders remembered — ${savedFolders.length} from workspace/folders.json`,
       );
     }
     this.log(
@@ -624,10 +641,46 @@ export class Simulation {
     }
   }
 
+  /* ------------------------------ folders ------------------------------ */
+
+  foldersView(): FolderView[] {
+    return this.folderStore.list();
+  }
+
+  private emitFolders(): void {
+    this.emitEvent({ type: "folders", folders: this.folderStore.list() });
+  }
+
+  async addFolder(
+    rawPath: string,
+  ): Promise<{ ok: boolean; folder?: FolderView; created?: boolean; reason?: string }> {
+    const result = await this.folderStore.ensure(rawPath);
+    if (!result.ok) return { ok: false, reason: result.reason };
+    this.emitFolders();
+    this.log(
+      "info",
+      `${result.created ? "created" : "selected"} build folder ${result.folder!.path}`,
+    );
+    return { ok: true, folder: result.folder, created: result.created };
+  }
+
+  async removeFolder(rawPath: string): Promise<{ ok: boolean; reason?: string }> {
+    const removed = await this.folderStore.remove(rawPath);
+    if (!removed) return { ok: false, reason: "folder is not in the saved list" };
+    this.emitFolders();
+    return { ok: true };
+  }
+
   /* ------------------------------- chat ------------------------------- */
 
   private cloneConversation(conversation: ChatConversation): ChatConversation {
-    return { ...conversation, messages: conversation.messages.map((message) => ({ ...message })) };
+    return {
+      ...conversation,
+      messages: conversation.messages.map((message) => ({
+        ...message,
+        ...(message.files ? { files: [...message.files] } : {}),
+      })),
+    };
   }
 
   /** Newest conversation first, deep-copied for snapshots and wire events. */
@@ -671,10 +724,14 @@ export class Simulation {
    * answers it (BIOS → CPU → chips → synthesis), prior turns are handed to
    * BIOS and the blackboard as conversation context, and both the prompt and
    * the finished answer are appended to archive/chats.jsonl.
+   *
+   * With a build folder the same run gains scoped list/read/write file tools:
+   * chips write real files into that folder and the reply lists what was written.
    */
   async chat(
     conversationId: string | undefined,
     rawMessage: string,
+    rawFolder?: string,
   ): Promise<{ ok: boolean; conversation?: ChatConversation; message?: ChatMessage; reason?: string }> {
     const text = rawMessage.trim();
     if (!text) return { ok: false, reason: "empty message" };
@@ -689,6 +746,20 @@ export class Simulation {
       return { ok: false, reason: `no such conversation: ${requestedId}` };
     }
 
+    // An explicit folder string (including "") sets/clears the build target;
+    // omitting it keeps the conversation's current folder.
+    const folderRaw =
+      rawFolder !== undefined ? String(rawFolder).trim() : (conversation?.folder ?? "");
+    let folder: FolderView | undefined;
+    if (folderRaw) {
+      const ensured = await this.folderStore.ensure(folderRaw);
+      if (!ensured.ok) return { ok: false, reason: ensured.reason };
+      folder = ensured.folder;
+      this.emitFolders();
+    }
+    if (this.busy) return { ok: false, reason: "bus busy — wait for the current run to finish" };
+    if (!this.booted) return { ok: false, reason: "board is still booting" };
+
     const history = conversation ? this.chatHistory(conversation) : "";
     const now = Date.now();
     if (!conversation) {
@@ -697,12 +768,24 @@ export class Simulation {
         title: short(text, 64),
         createdAt: now,
         updatedAt: now,
+        ...(folder ? { folder: folder.path } : {}),
         messages: [],
       };
       this.chats.unshift(conversation);
+    } else if (folder) {
+      conversation.folder = folder.path;
+    } else {
+      delete conversation.folder;
     }
     const activeConversation = conversation;
-    const userMessage: ChatMessage = { id: uid("msg"), role: "user", text, at: now };
+    const scoped = folder ? new ScopedFolder(folder.path) : undefined;
+    const userMessage: ChatMessage = {
+      id: uid("msg"),
+      role: "user",
+      text,
+      at: now,
+      ...(folder ? { folder: folder.path } : {}),
+    };
     activeConversation.messages.push(userMessage);
     activeConversation.updatedAt = now;
 
@@ -718,23 +801,39 @@ export class Simulation {
     this.goal = goal;
     this.emitEvent({ type: "goal", goal: { ...goal } });
     this.setBusy(true);
-    this.chatActive = { conversationId: activeConversation.id, goalId: goal.id, startedAt: now };
+    this.chatActive = {
+      conversationId: activeConversation.id,
+      goalId: goal.id,
+      startedAt: now,
+      ...(folder ? { folder: folder.path } : {}),
+    };
 
     void this.chatStore.save(activeConversation);
     this.emitChat(activeConversation, userMessage);
 
     let reply!: ChatMessage;
-    const done = this.execute(goal, history)
+    const done = this.execute(goal, history, scoped)
       .catch((error) => this.fail(goal, error))
       .then(async () => {
         const at = Date.now();
         const ok = goal.status === "done";
+        const files = scoped?.files() ?? [];
+        const wroteFiles = folder !== undefined && files.length > 0;
+        let replyText = ok
+          ? goal.result ?? "(no output)"
+          : `Board run failed: ${goal.error ?? "unknown error"}`;
+        if (ok && folder && !wroteFiles) {
+          replyText = `${replyText}\n\nNo files were written in ${folder.path}.`;
+        } else if (ok && folder && files.length > 0) {
+          const missing = files.filter((file) => !replyText.includes(file));
+          if (missing.length > 0) {
+            replyText = `${replyText}\n\nFiles written in ${folder.path}: ${files.join(", ")}`;
+          }
+        }
         reply = {
           id: uid("msg"),
           role: "assistant",
-          text: ok
-            ? goal.result ?? "(no output)"
-            : `Board run failed: ${goal.error ?? "unknown error"}`,
+          text: replyText,
           at,
           goalId: goal.id,
           status: ok ? "done" : "error",
@@ -743,11 +842,18 @@ export class Simulation {
           cycles: goal.round,
           model: config.modelLabel,
           error: goal.error,
+          ...(folder ? { folder: folder.path } : {}),
+          ...(wroteFiles ? { files: [...files] } : {}),
         };
         activeConversation.messages.push(reply);
         activeConversation.updatedAt = at;
         this.chatActive = null;
-        this.chatStore.save(activeConversation);
+        await this.chatStore.save(activeConversation);
+        if (folder) {
+          // Refresh file count, preview and last-used time for the folders section.
+          await this.folderStore.ensure(folder.path).catch(() => undefined);
+          this.emitFolders();
+        }
         this.emitChat(activeConversation, reply);
       })
       .finally(() => this.setBusy(false));
@@ -789,9 +895,18 @@ export class Simulation {
     return { ok: true };
   }
 
-  private async execute(goal: GoalView, chatHistory?: string): Promise<void> {
+  private async execute(goal: GoalView, chatHistory?: string, folder?: ScopedFolder): Promise<void> {
     this.log("info", `operator goal: ${short(goal.text, 130)}`);
     this.blackboard.set("goal", goal.text, "operator");
+    if (folder) {
+      this.blackboard.set("build:folder", folder.root, "operator");
+      this.log("info", `build folder armed: ${folder.root}`);
+    } else if (this.blackboard.keys().includes("build:folder")) {
+      this.blackboard.set("build:folder", "(none - normal chat)", "operator");
+    }
+    if (folder || this.blackboard.keys().includes("build:files")) {
+      this.blackboard.set("build:files", "(none this run)", "operator");
+    }
     if (chatHistory !== undefined) {
       this.blackboard.set(
         "chat:history",
@@ -809,7 +924,7 @@ export class Simulation {
       label: short(goal.text, 34),
     });
 
-    const queue = await this.decompose(goal, chatHistory);
+    const queue = await this.decompose(goal, chatHistory, folder);
     if (queue.length === 0) {
       this.fail(goal, new Error("BIOS produced no dispatchable tasks"));
       return;
@@ -829,14 +944,14 @@ export class Simulation {
       this.emitEvent({ type: "goal", goal: { ...goal } });
       this.log("info", `cycle ${round}/${config.maxRounds}`);
 
-      const next = await this.plan(round, queue);
+      const next = await this.plan(round, queue, folder);
       if (next.length === 0 && notes.length === 0) break;
 
-      await Promise.all(next.map((item) => this.dispatch(item, round)));
+      await Promise.all(next.map((item) => this.dispatch(item, round, folder)));
       notes = this.blackboard.notes();
 
-      const verdict = await this.synthesise(round, notes);
-      if (verdict.done) {
+      const verdict = await this.synthesise(round, notes, folder);
+      if (verdict.done && (!folder || queue.every((item) => item.done))) {
         goal.status = "done";
         goal.result = verdict.result;
         this.emitEvent({ type: "goal", goal: { ...goal } });
@@ -870,7 +985,7 @@ export class Simulation {
 
   /* --------------------------- reasoning --------------------------- */
 
-  private async decompose(goal: GoalView, chatHistory?: string): Promise<QueueItem[]> {
+  private async decompose(goal: GoalView, chatHistory?: string, folder?: ScopedFolder): Promise<QueueItem[]> {
     const bios = this.registry.agents.get("bios");
     if (!bios) throw new Error("BIOS agent missing");
 
@@ -899,10 +1014,17 @@ export class Simulation {
               chatHistory,
             ]
           : []),
+        ...(folder
+          ? [
+              "",
+              "ACTIVE BUILD FOLDER",
+              "This is a folder run. For a build or edit request, assign 1–3 units that write complete working files with write_file, with one owner per file. For a small project prefer one implementation unit to keep its files consistent. Follow-up edits should inspect the existing files first. For questions about the project, inspect and answer without editing.",
+            ]
+          : []),
         "",
         "Return the task graph as JSON.",
       ].join("\n"),
-      meta: { goal: goal.text },
+      meta: { goal: goal.text, folder: !!folder },
       maxTokens: 700,
     });
 
@@ -930,7 +1052,7 @@ export class Simulation {
     return queue;
   }
 
-  private async plan(round: number, queue: QueueItem[]): Promise<QueueItem[]> {
+  private async plan(round: number, queue: QueueItem[], folder?: ScopedFolder): Promise<QueueItem[]> {
     const remaining = queue.filter((item) => !item.done);
     if (remaining.length === 0) return [];
 
@@ -971,7 +1093,7 @@ export class Simulation {
         : undefined;
       const item = byId ?? byAgent;
       if (!item || chosen.includes(item)) continue;
-      if (typeof pick?.brief === "string" && pick.brief.trim()) item.brief = pick.brief.trim();
+      if (!folder && typeof pick?.brief === "string" && pick.brief.trim()) item.brief = pick.brief.trim();
       chosen.push(item);
     }
 
@@ -982,11 +1104,13 @@ export class Simulation {
   private async synthesise(
     round: number,
     notes: string[],
+    folder?: ScopedFolder,
   ): Promise<{ done: boolean; result: string }> {
     const cpu = this.registry.agents.get("cpu");
     if (!cpu) return { done: round >= 2, result: notes.slice(-1)[0] ?? "" };
 
     this.setAgent("cpu", { state: "busy", task: `cycle ${round} synthesis` });
+    const written = folder?.files() ?? [];
 
     const res = await this.call({
       agent: "cpu",
@@ -998,12 +1122,25 @@ export class Simulation {
         "OPERATOR GOAL",
         this.goal?.text ?? "(unknown)",
         "",
+        ...(folder
+          ? [
+              "ACTIVE BUILD FOLDER",
+              "FILES WRITTEN INTO THE FOLDER",
+              written.length > 0 ? written.join(", ") : "(none yet)",
+              "Use this list as the record of actual writes. Describe what changed and how to open or run it. Do not claim files were written or tested if they were not.",
+              "",
+            ]
+          : []),
         "BLACKBOARD",
         this.blackboard.digest(2400),
         "",
         "Decide whether the goal is satisfied. Return JSON.",
       ].join("\n"),
-      meta: { round, notes },
+      meta: {
+        round,
+        notes,
+        ...(folder ? { folder: true, buildFiles: written } : {}),
+      },
       maxTokens: 600,
     });
 
@@ -1052,7 +1189,7 @@ export class Simulation {
 
   /* --------------------------- dispatch --------------------------- */
 
-  private async dispatch(item: QueueItem, round: number): Promise<void> {
+  private async dispatch(item: QueueItem, round: number, folder?: ScopedFolder): Promise<void> {
     const manifest = this.registry.agents.get(item.agent);
     item.done = true;
     if (!manifest) return;
@@ -1071,7 +1208,8 @@ export class Simulation {
         brief: item.brief,
         context: this.contextSlice(1600),
         invoke: this.invokerFor(item.agent),
-        tools: this.toolContext(item.agent),
+        tools: this.toolContext(item.agent, 0, folder),
+        goalText: folder ? this.goal?.text : undefined,
       });
 
       this.blackboard.set(`result:${item.agent}:r${round}`, result.text, item.agent);
@@ -1287,11 +1425,12 @@ export class Simulation {
     }
   }
 
-  private toolContext(agentId: string, depth = 0): ToolContext {
+  private toolContext(agentId: string, depth = 0, folder?: ScopedFolder): ToolContext {
     return {
       agentId,
       blackboard: this.blackboard,
       log: (level, text) => this.log(level, text, agentId),
+      ...(folder ? { folder } : {}),
 
       askAgent: async (target, question) => {
         if (depth > 0) return "rejected: peer questions cannot be nested";
@@ -1317,8 +1456,9 @@ export class Simulation {
             brief: question,
             context: this.contextSlice(1200),
             invoke: this.invokerFor(target),
-            tools: this.toolContext(target, depth + 1),
+            tools: this.toolContext(target, depth + 1, folder),
             depth: depth + 1,
+            goalText: folder ? this.goal?.text : undefined,
           });
 
           const view = this.agents.get(target);

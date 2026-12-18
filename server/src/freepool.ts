@@ -98,7 +98,7 @@ export class FreePool {
         ...opts,
         provider: "free",
         model: opts.model ?? FALLBACK_FREE_MODEL,
-        maxTokens: opts.maxTokens ?? config.free.maxTokens,
+        maxTokens: Math.min(opts.maxTokens ?? config.free.maxTokens, config.free.maxTokens),
       });
       return res;
     } catch (error) {

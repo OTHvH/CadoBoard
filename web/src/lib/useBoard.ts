@@ -38,6 +38,9 @@ function apply(state: Snapshot | null, event: ServerEvent): Snapshot | null {
     case "chat":
       return { ...state, chats: event.chats, chatActive: event.active };
 
+    case "folders":
+      return { ...state, folders: event.folders };
+
     case "assignments":
       return { ...state, assignments: event.assignments };
 

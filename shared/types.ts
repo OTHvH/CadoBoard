@@ -116,6 +116,10 @@ export interface ChatMessage {
   /** Model label the board was using for the run. */
   model?: string;
   error?: string;
+  /** Build folder selected when this message was sent. */
+  folder?: string;
+  /** Files written into the build folder by this run (relative paths). */
+  files?: string[];
 }
 
 export interface ChatConversation {
@@ -123,6 +127,8 @@ export interface ChatConversation {
   title: string;
   createdAt: number;
   updatedAt: number;
+  /** Local build folder this conversation is currently building in. */
+  folder?: string;
   messages: ChatMessage[];
 }
 
@@ -130,6 +136,21 @@ export interface ChatActive {
   conversationId: string;
   goalId: string;
   startedAt: number;
+  /** Build folder for the active prompt, when one was selected. */
+  folder?: string;
+}
+
+/** A local folder the operator selected for builds (workspace/folders.json). */
+export interface FolderView {
+  path: string;
+  name: string;
+  /** Files counted up to two levels deep (capped). */
+  fileCount: number;
+  /** Top-level entries preview (directories end with "/"). */
+  preview: string[];
+  exists: boolean;
+  addedAt: number;
+  lastUsedAt: number;
 }
 
 /* -------------------------------- archive -------------------------------- */
@@ -261,6 +282,8 @@ export interface Snapshot {
   chats: ChatConversation[];
   /** Set while a chat prompt is running through the board. */
   chatActive: ChatActive | null;
+  /** Recently selected local build folders. */
+  folders: FolderView[];
   board: BoardView;
   goal: GoalView | null;
   cache: CacheEntry[];
@@ -290,6 +313,7 @@ export type ServerEvent =
       conversation?: ChatConversation;
       message?: ChatMessage;
     }
+  | { type: "folders"; folders: FolderView[] }
   | { type: "archive"; archive: ArchiveView }
   | { type: "boot"; line: BootLine }
   | { type: "hello-miss"; reason: string };

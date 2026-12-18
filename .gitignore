@@ -10,6 +10,7 @@ archive/
 workspace/.snapshots/
 workspace/agent-models.json
 workspace/subagent-models.json
+workspace/folders.json
 workspace/peripherals/
 workspace/protocols/
 *.log

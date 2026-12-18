@@ -40,10 +40,16 @@ app.post("/api/goal", async (request, reply) => {
 });
 
 app.post("/api/chat", async (request, reply) => {
-  const body = request.body as { conversationId?: string; message?: string } | undefined;
+  const body = request.body as
+    | { conversationId?: string; message?: string; folder?: string | null }
+    | undefined;
+  // An explicit `folder` (even empty string to clear it) sets the build target;
+  // omitting the field keeps the conversation's current folder.
+  const hasFolder = !!body && Object.prototype.hasOwnProperty.call(body, "folder");
   const result = await sim.chat(
     body?.conversationId ? String(body.conversationId) : undefined,
     String(body?.message ?? ""),
+    hasFolder ? String(body?.folder ?? "") : undefined,
   );
   if (!result.ok) return reply.code(409).send(result);
   return result;
@@ -52,6 +58,23 @@ app.post("/api/chat", async (request, reply) => {
 app.get("/api/chats", async () => {
   const state = sim.snapshot();
   return { chats: state.chats, active: state.chatActive };
+});
+
+app.get("/api/folders", async () => ({ folders: sim.foldersView() }));
+
+app.post("/api/folder", async (request, reply) => {
+  const body = request.body as { path?: string } | undefined;
+  const result = await sim.addFolder(String(body?.path ?? ""));
+  if (!result.ok) return reply.code(409).send(result);
+  return result;
+});
+
+app.delete("/api/folder", async (request, reply) => {
+  const body = request.body as { path?: string } | undefined;
+  const query = request.query as { path?: string } | undefined;
+  const result = await sim.removeFolder(String(body?.path ?? query?.path ?? ""));
+  if (!result.ok) return reply.code(409).send(result);
+  return result;
 });
 
 app.post("/api/ask", async (request, reply) => {
@@ -184,6 +207,7 @@ const banner = [
   `  openai   ${config.openai.enabled ? `routed chips: ${config.openai.chips.join(", ") || "(none — pick in UI)"}` : "dormant (add OPENAI_API_KEY + OPENAI_MODEL to .env)"}`,
   `  archive  ${config.dirs.archive}/events.jsonl`,
   `  chats    ${config.dirs.chatLog} (local, append-only)`,
+  `  folders  ${config.dirs.folders} (recent build folders)`,
   `  ui       http://localhost:5173  (dev)  ·  http://${config.host}:${config.port}  (built)`,
   "",
 ].join("\n");

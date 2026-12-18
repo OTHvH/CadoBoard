@@ -1,10 +1,14 @@
 import type { LogLevel } from "../../shared/types.ts";
 import type { Blackboard } from "./blackboard.ts";
+import type { ScopedFolder } from "./folders.ts";
+import { config } from "./config.ts";
 
 export interface ToolContext {
   agentId: string;
   blackboard: Blackboard;
   log: (level: LogLevel, text: string) => void;
+  /** Present only during build-in-folder runs; all paths stay inside root. */
+  folder?: ScopedFolder;
   writePeripheral: (input: {
     name: string;
     role: string;
@@ -110,6 +114,71 @@ export function toolsFor(names: string[]): any[] {
   return names.map((name) => DEFINITIONS[name]).filter(Boolean);
 }
 
+/** Folder build tools, appended to every chip's tool list during folder runs. */
+const FOLDER_DEFINITIONS: any[] = [
+  {
+    type: "function",
+    function: {
+      name: "list_files",
+      description:
+        "List files and folders inside the active build folder. Use it before editing or to verify what exists.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: {
+            type: "string",
+            description: "Optional subfolder relative to the active folder. Omit for the folder root.",
+          },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "read_file",
+      description:
+        "Read a UTF-8 text file inside the active build folder so you can edit or verify it.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: {
+            type: "string",
+            description: "File path relative to the active folder, e.g. index.html or src/app.js.",
+          },
+        },
+        required: ["path"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "write_file",
+      description:
+        "Create or overwrite a file inside the active build folder. path is relative to the folder root; content is the complete file content (not a snippet or diff). Parent folders are created automatically.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: {
+            type: "string",
+            description: "File path relative to the active folder, e.g. index.html or src/app.js.",
+          },
+          content: {
+            type: "string",
+            description: "The complete UTF-8 file content to write.",
+          },
+        },
+        required: ["path", "content"],
+      },
+    },
+  },
+];
+
+export function folderToolsFor(): any[] {
+  return FOLDER_DEFINITIONS;
+}
+
 export async function runTool(
   name: string,
   args: Record<string, any>,
@@ -163,6 +232,44 @@ export async function runTool(
       const task = String(args.task ?? "").trim();
       if (!worker || !task) return "rejected: worker and task are required";
       return ctx.delegate(worker, task);
+    }
+
+    case "list_files": {
+      if (!ctx.folder) return "rejected: no build folder is selected";
+      const target = String(args.path ?? args.dir ?? args.folder ?? "");
+      try {
+        return await ctx.folder.list(target);
+      } catch (error) {
+        return `error: ${(error as Error).message}`;
+      }
+    }
+
+    case "read_file": {
+      if (!ctx.folder) return "rejected: no build folder is selected";
+      const target = String(args.path ?? args.file ?? args.filename ?? "").trim();
+      if (!target) return "rejected: path is required";
+      try {
+        return await ctx.folder.read(target);
+      } catch (error) {
+        return `error: ${(error as Error).message}`;
+      }
+    }
+
+    case "write_file": {
+      if (!ctx.folder) return "rejected: no build folder is selected";
+      const target = String(
+        args.path ?? args.file ?? args.filename ?? args.rel_path ?? "",
+      ).trim();
+      if (!target) return "rejected: path is required";
+      if (typeof args.content !== "string") return "rejected: content must be a string";
+      try {
+        const written = await ctx.folder.write(target, args.content, config.dry);
+        ctx.blackboard.set("build:files", ctx.folder.files().join(", "), ctx.agentId);
+        ctx.log("info", `${ctx.agentId} write_file ${written.path} (${written.bytes} bytes)`);
+        return `wrote ${written.path} (${written.bytes} bytes)`;
+      } catch (error) {
+        return `error: ${(error as Error).message}`;
+      }
     }
 
     default:
