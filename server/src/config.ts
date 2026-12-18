@@ -1,6 +1,8 @@
-import { config as loadEnv } from "dotenv";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { config as loadEnv } from "dotenv";
 
 const srcDir = dirname(fileURLToPath(import.meta.url));
 
@@ -12,6 +14,31 @@ loadEnv({ path: resolve(ROOT, ".env") });
 const apiKey = (process.env.KADO_API_KEY ?? "").trim();
 const openaiKey = (process.env.OPENAI_API_KEY ?? "").trim();
 const openaiModel = (process.env.OPENAI_MODEL ?? "").trim();
+
+/**
+ * Shared secret for real LAN worker PCs. Read from WORKER_TOKEN or generated
+ * once in workspace/worker-token (gitignored). It is only ever checked on the
+ * server and printed to the local console — never sent to the browser.
+ */
+function workerToken(): string {
+  const fromEnv = (process.env.WORKER_TOKEN ?? "").trim();
+  if (fromEnv) return fromEnv;
+  const file = resolve(ROOT, "workspace", "worker-token");
+  try {
+    const saved = readFileSync(file, "utf8").trim();
+    if (saved.length >= 16) return saved;
+  } catch {
+    /* generate below */
+  }
+  const generated = randomBytes(24).toString("hex");
+  try {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, generated, { encoding: "utf8", mode: 0o600 });
+  } catch {
+    /* ephemeral token still works for this process */
+  }
+  return generated;
+}
 
 function csv(value: string | undefined): string[] {
   return (value ?? "")
@@ -49,8 +76,11 @@ const providerId = process.env.OPENAI_MODEL ? "openai" : "kado";
 
 export const config = {
   root: ROOT,
-  host: "127.0.0.1",
+  /** Bind 0.0.0.0 to accept real LAN worker PCs. Default stays loopback-only. */
+  host: process.env.HOST ?? "127.0.0.1",
   port: Number(process.env.PORT ?? 8787),
+  /** Token LAN worker PCs authenticate with (never exposed to the browser). */
+  workerToken: workerToken(),
 
   apiKey,
   baseUrl: (process.env.KADO_BASE_URL ?? "https://api.kado.so/v1").replace(/\/+$/, ""),
@@ -81,6 +111,8 @@ export const config = {
     chatLog: resolve(ROOT, "archive", "chats.jsonl"),
     /** Recent local build folders chosen in Board Chat. */
     folders: resolve(ROOT, "workspace", "folders.json"),
+    /** Legitimate free-tier offers found by research (no secrets stored). */
+    offers: resolve(ROOT, "workspace", "offers.json"),
   },
 
   /**
@@ -124,8 +156,27 @@ export const config = {
     mayTrain: true,
   },
 
+  /**
+   * Thinking mode. Each iteration plans, dispatches units, then a critic scores
+   * the evidence against the goal and BIOS criteria. Below the pass bar the
+   * critic's gaps become the next attempt's refined briefs. Hard caps keep the
+   * loop bounded by the PSU and the attempt budget.
+   */
+  think: {
+    maxAttempts: positiveInt(process.env.THINK_MAX_ATTEMPTS, 4, 1, 8),
+    passScore: positiveInt(process.env.THINK_PASS_SCORE, 80, 40, 100),
+    /** Let the NIC run a live web-research step before planning when needed. */
+    research: process.env.THINK_RESEARCH !== "0",
+    /** One web-research call per attempt at most; hard per-run cap. */
+    researchCallsPerRun: positiveInt(process.env.THINK_RESEARCH_CALLS, 2, 0, 4),
+    /** How long the main waits for a LAN worker to claim/return a unit. */
+    workerClaimMs: positiveInt(process.env.WORKER_CLAIM_MS, 20_000, 1000, 120_000),
+    workerTaskMs: positiveInt(process.env.WORKER_TASK_MS, 90_000, 5000, 600_000),
+    /** A worker with no heartbeat for this long shows offline. */
+    workerOfflineMs: positiveInt(process.env.WORKER_OFFLINE_MS, 45_000, 5000, 600_000),
+  },
+
   tickMs: 1200,
-  maxRounds: 4,
 } as const;
 
 export type Config = typeof config;

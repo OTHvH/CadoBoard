@@ -10,6 +10,7 @@ import type {
 import { CacheList } from "../components/CacheList";
 import { ModelSelect } from "../components/ModelSelect";
 import { SubagentBay } from "../components/SubagentBay";
+import { ThinkSummary, ThinkTrace } from "../components/ThinkTrace";
 
 export interface AskEntry {
   q: string;
@@ -37,7 +38,14 @@ function GoalCard({ goal }: { goal: GoalView }) {
         <span className={`pill pill-goal-${goal.status}`}>{goal.status}</span>
       </div>
       <p className="goal-text">{goal.text}</p>
-      {goal.round > 0 && <div className="goal-meta">cycle {goal.round} / 4</div>}
+      {goal.think ? (
+        <>
+          <ThinkSummary think={goal.think} />
+          <ThinkTrace goal={goal} />
+        </>
+      ) : (
+        goal.round > 0 && <div className="goal-meta">attempt {goal.round}</div>
+      )}
       {goal.result && (
         <div className="block">
           <span className="eyebrow">RESULT</span>

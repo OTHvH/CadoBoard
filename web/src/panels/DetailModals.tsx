@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import type { AgentView, CacheEntry, GoalView, Packet, Snapshot } from "@shared/types";
 import { ModelSelect } from "../components/ModelSelect";
 import { Modal } from "../components/Modal";
+import { ThinkSummary, ThinkTrace } from "../components/ThinkTrace";
 import type { AskEntry, ModelControls } from "./Inspector";
 
 function timeOf(at: number): string {
@@ -459,9 +460,16 @@ export function GoalModal({
       <div className="dossier-top">
         <span className={`pill pill-goal-${goal.status}`}>{goal.status}</span>
         <span className="tag">{goal.id}</span>
-        <span className="tag">cycle {goal.round} / 4</span>
+        <span className="tag">attempt {goal.round} / {goal.think?.maxAttempts ?? 4}</span>
         <span className="tag">elapsed {seconds}s</span>
       </div>
+      {goal.think && (
+        <div className="block">
+          <span className="eyebrow">THINKING LOOP</span>
+          <ThinkSummary think={goal.think} />
+          <ThinkTrace goal={goal} />
+        </div>
+      )}
       <div className="block">
         <span className="eyebrow">OPERATOR GOAL</span>
         <p>{goal.text}</p>

@@ -5,6 +5,9 @@ import { PacketLayer } from "./board/Packets";
 import { buildGeometry } from "./board/layout";
 import { ChatModal } from "./components/ChatModal";
 import { Modal } from "./components/Modal";
+import { OffersModal } from "./components/OffersModal";
+import { PcModal } from "./components/PcModal";
+import { PcRack } from "./components/PcRack";
 import { PsuMeter } from "./components/PsuMeter";
 import { SubagentBay } from "./components/SubagentBay";
 import { useBoard } from "./lib/useBoard";
@@ -14,7 +17,8 @@ import { ConsolePanel } from "./panels/Console";
 import { AgentModal, GoalModal, PowerModal } from "./panels/DetailModals";
 import { Inspector, type AskEntry, type ModelControls } from "./panels/Inspector";
 
-type Tab = "inspector" | "console" | "board";
+type Tab = "inspector" | "system";
+type SystemView = "log" | "board";
 type Route = "board" | "archive";
 type ModalState =
   | { type: "agent"; id: string }
@@ -22,6 +26,8 @@ type ModalState =
   | { type: "power" }
   | { type: "goal"; goal: GoalView }
   | { type: "chat" }
+  | { type: "pcs"; id: string }
+  | { type: "offers" }
   | null;
 
 function readRoute(): Route {
@@ -38,6 +44,7 @@ export default function App() {
   const { snap, packets, connected } = useBoard();
   const [selected, setSelected] = useState("cpu");
   const [tab, setTab] = useState<Tab>("inspector");
+  const [systemView, setSystemView] = useState<SystemView>("log");
   const [goalText, setGoalText] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   const [threads, setThreads] = useState<Record<string, AskEntry[]>>({});
@@ -201,6 +208,31 @@ export default function App() {
     setRoute("board");
   }, []);
 
+  const openPc = useCallback((id: string) => setModal({ type: "pcs", id }), []);
+  const openOffers = useCallback(() => setModal({ type: "offers" }), []);
+
+  const researchOffers = useCallback(async () => {
+    try {
+      const response = await fetch("/api/offers/research", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data.ok) {
+        setNotice(String(data.reason ?? "free-tier scan failed"));
+      } else {
+        setNotice(
+          data.added > 0
+            ? `Free-tier scan added ${data.added} new offer${data.added === 1 ? "" : "s"}`
+            : "Free-tier scan finished — no new offers found",
+        );
+      }
+    } catch {
+      setNotice("server unreachable");
+    }
+  }, []);
+
   if (!snap) {
     return (
       <div className="boot-screen">
@@ -234,19 +266,30 @@ export default function App() {
     const ok = await post("/api/goal", { text });
     if (ok) {
       setGoalText("");
-      setTab("console");
+      setTab("inspector");
     }
   };
 
   const growBoard = async () => {
     if (active) return;
     const ok = await post("/api/extend");
-    if (ok) setTab("console");
+    if (ok) {
+      setTab("system");
+      setSystemView("log");
+    }
   };
 
   const reset = async () => {
     const ok = await post("/api/reset");
-    if (ok) setTab("console");
+    if (ok) {
+      setTab("system");
+      setSystemView("log");
+    }
+  };
+
+  const closeMenu = (event: { currentTarget: HTMLElement }) => {
+    const details = event.currentTarget.closest("details");
+    if (details) details.open = false;
   };
 
   return (
@@ -269,12 +312,6 @@ export default function App() {
           <button className="btn primary" type="submit" disabled={active || !goalText.trim()}>
             RUN
           </button>
-          <button className="btn" type="button" onClick={growBoard} disabled={active}>
-            GROW BOARD
-          </button>
-          <button className="btn ghost" type="button" onClick={reset}>
-            RESET
-          </button>
           <button
             className="btn chat-btn"
             type="button"
@@ -285,13 +322,59 @@ export default function App() {
             {snap.chats.length > 0 && <span className="badge">{snap.chats.length}</span>}
           </button>
           <button
-            className="btn archive-btn"
+            className="btn"
             type="button"
-            onClick={openArchive}
-            title="Open PCIE-1 NVMe archive page"
+            onClick={() => openPc("main")}
+            title="Open the PC rack — click any PC to see its motherboard and components"
           >
-            NVMe <span className="badge">{snap.archive.total.toLocaleString()}</span>
+            PCS
+            <span className="badge">{snap.pcs.length}</span>
           </button>
+          <details className="menu">
+            <summary className="btn menu-summary" aria-label="More board actions" title="More actions">
+              ⋯
+            </summary>
+            <div className="menu-pop">
+              <button
+                type="button"
+                disabled={active}
+                onClick={(event) => {
+                  closeMenu(event);
+                  void growBoard();
+                }}
+              >
+                GROW BOARD
+              </button>
+              <button
+                type="button"
+                onClick={(event) => {
+                  closeMenu(event);
+                  openOffers();
+                }}
+              >
+                FREE ACCESS OFFERS
+              </button>
+              <button
+                type="button"
+                onClick={(event) => {
+                  closeMenu(event);
+                  openArchive();
+                }}
+              >
+                NVMe ARCHIVE
+                <span className="badge">{snap.archive.total.toLocaleString()}</span>
+              </button>
+              <button
+                type="button"
+                onClick={(event) => {
+                  closeMenu(event);
+                  void reset();
+                }}
+              >
+                RESET BOARD
+              </button>
+            </div>
+          </details>
         </form>
 
         <button
@@ -329,6 +412,8 @@ export default function App() {
             </div>
           </div>
 
+          <PcRack pcs={snap.pcs} onOpen={openPc} />
+
           <div className="stage-foot">
             <span className={`dot ${connected ? "on" : "off"}`} />
             <span>{connected ? "bus connected" : "reconnecting…"}</span>
@@ -359,22 +444,15 @@ export default function App() {
               INSPECTOR
             </button>
             <button
-              className={`tab ${tab === "console" ? "active" : ""}`}
+              className={`tab ${tab === "system" ? "active" : ""}`}
               type="button"
-              onClick={() => setTab("console")}
+              onClick={() => setTab("system")}
             >
-              CONSOLE
-            </button>
-            <button
-              className={`tab ${tab === "board" ? "active" : ""}`}
-              type="button"
-              onClick={() => setTab("board")}
-            >
-              BOARD STATE
+              SYSTEM
             </button>
           </nav>
 
-          <div className={`panel-body ${tab === "console" ? "panel-body-console" : ""}`}>
+          <div className={`panel-body ${tab === "system" ? "panel-body-console" : ""}`}>
             {tab === "inspector" && (
               <Inspector
                 agent={selectedAgent}
@@ -390,16 +468,37 @@ export default function App() {
                 onSubModel={assignSubModel}
               />
             )}
-            {tab === "console" && <ConsolePanel logs={snap.logs} />}
-            {tab === "board" && (
-              <BoardPanel
-                board={snap.board}
-                cache={snap.cache}
-                onRevert={(snapshotId) => {
-                  void post("/api/revert", { snapshotId });
-                }}
-                onOpenArchive={openArchive}
-              />
+            {tab === "system" && (
+              <div className="system-panel">
+                <div className="seg" role="tablist" aria-label="System view">
+                  <button
+                    type="button"
+                    className={systemView === "log" ? "seg-on" : ""}
+                    onClick={() => setSystemView("log")}
+                  >
+                    LOG
+                  </button>
+                  <button
+                    type="button"
+                    className={systemView === "board" ? "seg-on" : ""}
+                    onClick={() => setSystemView("board")}
+                  >
+                    BOARD
+                  </button>
+                </div>
+                {systemView === "log" ? (
+                  <ConsolePanel logs={snap.logs} />
+                ) : (
+                  <BoardPanel
+                    board={snap.board}
+                    cache={snap.cache}
+                    onRevert={(snapshotId) => {
+                      void post("/api/revert", { snapshotId });
+                    }}
+                    onOpenArchive={openArchive}
+                  />
+                )}
+              </div>
             )}
           </div>
         </aside>
@@ -439,6 +538,27 @@ export default function App() {
       )}
 
       {modal?.type === "power" && <PowerModal snap={snap} onClose={() => setModal(null)} />}
+
+      {modal?.type === "pcs" && (() => {
+        const pc = snap.pcs.find((entry) => entry.id === modal.id) ?? snap.pcs[0];
+        return pc ? (
+          <PcModal
+            snap={snap}
+            pc={pc}
+            controls={controls}
+            onClose={() => setModal(null)}
+            onOpenOffers={openOffers}
+          />
+        ) : null;
+      })()}
+
+      {modal?.type === "offers" && (
+        <OffersModal
+          snap={snap}
+          onResearch={() => void researchOffers()}
+          onClose={() => setModal(null)}
+        />
+      )}
 
       {modal?.type === "chat" && (
         <ChatModal

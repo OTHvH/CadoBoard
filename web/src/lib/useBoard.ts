@@ -41,6 +41,12 @@ function apply(state: Snapshot | null, event: ServerEvent): Snapshot | null {
     case "folders":
       return { ...state, folders: event.folders };
 
+    case "pcs":
+      return { ...state, pcs: event.pcs };
+
+    case "offers":
+      return { ...state, offers: event.offers };
+
     case "assignments":
       return { ...state, assignments: event.assignments };
 

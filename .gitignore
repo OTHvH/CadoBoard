@@ -11,6 +11,8 @@ workspace/.snapshots/
 workspace/agent-models.json
 workspace/subagent-models.json
 workspace/folders.json
+workspace/offers.json
+workspace/worker-token
 workspace/peripherals/
 workspace/protocols/
 *.log

@@ -23,7 +23,7 @@ export interface ChatResult {
   model: string;
 }
 
-export type Purpose = "bios" | "plan" | "synth" | "work";
+export type Purpose = "bios" | "plan" | "work" | "critic" | "research";
 
 export interface ChatOptions {
   purpose: Purpose;
@@ -56,6 +56,14 @@ export class LlmError extends Error {
 
 export async function chat(opts: ChatOptions): Promise<ChatResult> {
   if (config.dry) return dryChat(opts);
+  return liveChat(opts, opts.provider ?? "kado");
+}
+
+/**
+ * Live-only call, used by worker PCs whose keyless free pool must run even
+ * though they have no Kado key on that machine. Never returns canned output.
+ */
+export async function chatLive(opts: ChatOptions): Promise<ChatResult> {
   return liveChat(opts, opts.provider ?? "kado");
 }
 
@@ -238,6 +246,10 @@ function dryAnswer(opts: ChatOptions): { text: string; toolCalls: ToolCall[] } {
       return {
         text: JSON.stringify({
           summary: `Local scaffold plan for "${goal}"`,
+          criteria: [
+            "Files in the folder implement the requested experience end to end",
+            "The reply lists what was actually written and how to open it",
+          ],
           tasks: [
             {
               id: "t1",
@@ -265,6 +277,10 @@ function dryAnswer(opts: ChatOptions): { text: string; toolCalls: ToolCall[] } {
     return {
       text: JSON.stringify({
         summary: `Goal parsed and mapped onto the board: ${goal}`,
+        criteria: [
+          `The answer directly addresses: ${goal}`,
+          "Key claims are grounded in the board's research or work notes",
+        ],
         tasks: [
           {
             id: "t1",
@@ -291,6 +307,22 @@ function dryAnswer(opts: ChatOptions): { text: string; toolCalls: ToolCall[] } {
   }
 
   if (opts.purpose === "plan") {
+    if (meta.retry === true) {
+      const gaps: string[] = Array.isArray(meta.gaps) ? meta.gaps.map(String) : [];
+      return {
+        text: JSON.stringify({
+          rationale: "Compose a retry unit that targets the critic's gaps.",
+          next: [
+            {
+              agent: "cpu",
+              title: "Close critic gaps",
+              brief: `Address the critic's gaps with concrete, verified evidence: ${gaps.join("; ") || "restate the result and check it against the goal"}`,
+            },
+          ],
+        }),
+        toolCalls: [],
+      };
+    }
     const remaining: any[] = meta.remaining ?? [];
     const next = remaining.slice(0, 2).map((task) => ({
       id: task.id,
@@ -309,30 +341,55 @@ function dryAnswer(opts: ChatOptions): { text: string; toolCalls: ToolCall[] } {
     };
   }
 
-  if (opts.purpose === "synth") {
-    const round = Number(meta.round ?? 1);
-    const notes: string[] = meta.notes ?? [];
-    const done = round >= 2 || notes.length >= 3;
+  if (opts.purpose === "research") {
+    return {
+      text: JSON.stringify({
+        summary:
+          "Dry mode has no live web lookup; using the local catalog of legitimate free tiers. Nothing was scraped.",
+        offers: [],
+      }),
+      toolCalls: [],
+    };
+  }
+
+  if (opts.purpose === "critic") {
+    const attempt = Number(meta.attempt ?? 1);
+    const criteria: string[] = Array.isArray(meta.criteria) ? meta.criteria.map(String) : [];
+    const passScore = Number(meta.passScore ?? 80);
     const folder = meta.folder === true;
     const buildFiles: string[] = Array.isArray(meta.buildFiles) ? meta.buildFiles.map(String) : [];
-    let result = done
-      ? `Board consensus after ${round} cycle(s): ${notes.slice(-3).join(" / ")}`
-      : "Synthesis incomplete; another cycle is required.";
-    if (done && folder) {
-      if (buildFiles.length > 0) {
-        const entry = buildFiles.includes("index.html")
-          ? " Open index.html in a browser to try it."
-          : "";
-        result = `Dry mode wrote starter files: ${buildFiles.join(", ")}.${entry} Existing files were skipped.`;
-      } else {
-        result = "Dry mode can create starter files in a new folder. It cannot edit an existing project.";
-      }
+    const notes: string[] = Array.isArray(meta.notes) ? meta.notes.map(String) : [];
+    const passed = attempt >= 2;
+    const score = passed ? 90 : 55;
+    let result = passed
+      ? `Board consensus after ${attempt} attempt(s): ${notes.slice(-3).join(" / ") || "criteria checked"}`
+      : "";
+    if (passed && folder) {
+      result =
+        buildFiles.length > 0
+          ? `Dry mode wrote starter files: ${buildFiles.join(", ")}. Existing files were skipped.`
+          : "Dry mode can create starter files in a new folder. It cannot edit an existing project.";
     }
     return {
       text: JSON.stringify({
-        done,
+        pass: passed,
+        score,
         result,
-        rationale: done ? "All dispatched units reported back." : "More evidence needed.",
+        criteria,
+        gaps: passed
+          ? []
+          : [
+              criteria[0] ?? "the answer does not yet directly satisfy the operator goal",
+              "supporting steps are missing or unverified",
+            ],
+        next: passed
+          ? []
+          : [
+              {
+                agent: "nic",
+                brief: `Re-check the goal against the criteria and close the gaps: ${criteria[0] ?? "answer the operator goal directly"}.`,
+              },
+            ],
       }),
       toolCalls: [],
     };

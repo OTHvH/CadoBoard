@@ -8,15 +8,22 @@ import type {
   ChatActive,
   ChatConversation,
   ChatMessage,
+  ComponentRole,
   FolderView,
   GoalView,
   LogEntry,
   LogLevel,
+  OffersView,
   OpenAiView,
+  PcComponentView,
+  PcView,
   ServerEvent,
   Snapshot,
   SubagentCall,
   SubagentView,
+  ThinkPhase,
+  ThinkStep,
+  ThinkView,
 } from "../../shared/types.ts";
 import { ArchiveStore } from "./archive.ts";
 import { Blackboard } from "./blackboard.ts";
@@ -27,8 +34,10 @@ import { FolderStore, ScopedFolder } from "./folders.ts";
 import { FreePool } from "./freepool.ts";
 import { BudgetError, Governor } from "./governor.ts";
 import { chat, LlmError, type ChatOptions, type ChatResult, type ProviderName } from "./llm.ts";
+import { OfferStore } from "./offers.ts";
 import { loadSubagents, Registry, type SubagentManifest } from "./registry.ts";
 import { runTask, type ChatInvoker } from "./runtime.ts";
+import { WorkerHub, type WorkerResult } from "./workers.ts";
 import { Workspace } from "./workspace.ts";
 import { parseJson, short, sleep, uid } from "./util.ts";
 import type { ToolContext } from "./tools.ts";
@@ -86,6 +95,24 @@ async function writeJsonMap(path: string, map: Record<string, string>): Promise<
 }
 
 /**
+ * Goals that benefit from a live public-web research step before planning:
+ * lookups, current facts, APIs, scraping-like asks and source checks.
+ */
+function needsResearchFor(text: string): boolean {
+  return /\b(search|look ?up|find|research|investigate|current|latest|today|news|price|prices|api|apis|keys?|scrape|scraper|crawl|internet|web|online|free tier|provider|providers|sign ?up|verify|source|sources)\b/i.test(
+    text,
+  );
+}
+
+/** Fold critic gaps into a unit brief so a retry actually targets them. */
+function refineBrief(brief: string, gaps: string[], attempt: number): string {
+  const clean = brief.trim();
+  if (gaps.length === 0) return clean;
+  const gapText = gaps.map((gap, index) => `${index + 1}. ${gap}`).join(" ");
+  return `${clean}\n\nRETRY ${attempt + 1} — the critic judged the previous attempt incomplete. Close these gaps with concrete, verified results: ${gapText}`;
+}
+
+/**
  * The board. Owns the clock, the bus, the blackboard, the power governor, the
  * free subagent pool, the NVMe archive and the run loop that turns an
  * operator goal into bus traffic.
@@ -102,6 +129,8 @@ export class Simulation {
   private readonly blackboard: Blackboard;
   private readonly registry: Registry;
   private readonly workspace: Workspace;
+  private readonly workerHub: WorkerHub;
+  private readonly offerStore: OfferStore;
 
   private readonly agents = new Map<string, AgentView>();
   private readonly logs: LogEntry[] = [];
@@ -146,11 +175,16 @@ export class Simulation {
       peripherals: `${config.dirs.workspace}/peripherals`,
     });
     this.workspace = new Workspace(config.dirs.workspace);
+    this.workerHub = new WorkerHub(() => {
+      this.emitEvent({ type: "pcs", pcs: this.pcsView() });
+    });
+    this.offerStore = new OfferStore(config.dirs.offers);
   }
 
   async init(): Promise<void> {
     await this.workspace.init();
     await this.archive.init();
+    await this.offerStore.load();
     this.chats = await this.chatStore.load();
     await this.folderStore.load();
     await this.loadSubagentRoster();
@@ -196,11 +230,206 @@ export class Simulation {
       chatActive: this.chatActive ? { ...this.chatActive } : null,
       folders: this.folderStore.list(),
       board: this.board,
-      goal: this.goal ? { ...this.goal } : null,
+      pcs: this.pcsView(),
+      offers: this.offerStore.view(),
+      goal: this.goalView(this.goal),
       cache: this.blackboard.list(),
       logs: this.logs.slice(-180),
       boot: this.boot,
     };
+  }
+
+  /* --------------------------- main + worker PCs --------------------------- */
+
+  /** Main PC components are the chips on the board plus the free subagent hub. */
+  private mainComponents(): PcComponentView[] {
+    const components: PcComponentView[] = [];
+    for (const id of ["cpu", "ram", "nic", "gpu", "psu"] as const) {
+      const manifest = this.registry.agents.get(id);
+      if (!manifest) continue;
+      const choice = this.resolveAssignment(id);
+      const access =
+        choice.provider === "free"
+          ? config.free.enabled
+          : choice.provider === "openai"
+            ? config.openai.enabled
+            : !config.dry;
+      const accessLabel =
+        choice.provider === "free"
+          ? access
+            ? "keyless · free pool"
+            : "free pool disabled"
+          : access
+            ? choice.provider === "openai"
+              ? "OpenAI key present"
+              : "Kado key present"
+            : config.apiKey
+              ? "dry mode"
+              : "missing key";
+      components.push({
+        id,
+        role: id as ComponentRole,
+        name: manifest.name,
+        model: choice.label,
+        provider: choice.provider,
+        access,
+        accessLabel,
+        state: access ? "ready" : "missing",
+        ...(id === "nic" && manifest.web ? { note: "live web lookup" } : {}),
+      });
+    }
+    if (this.subViews.size > 0) {
+      const enabled = config.free.enabled && config.free.models.length > 0;
+      components.push({
+        id: "sub",
+        role: "hub",
+        name: "SUB",
+        model: enabled ? `${config.free.models.length} keyless free models` : "free pool",
+        provider: "free",
+        access: enabled,
+        accessLabel: enabled ? "keyless" : "free pool disabled",
+        state: enabled ? "ready" : "missing",
+        note: enabled ? "free models may log prompts" : undefined,
+      });
+    }
+    return components;
+  }
+
+  /** The main PC plus every registered LAN worker PC, all clickable in the UI. */
+  private pcsView(): PcView[] {
+    const components = this.mainComponents();
+    let requests = 0;
+    let errors = 0;
+    for (const agent of this.agents.values()) {
+      requests += agent.requests;
+      errors += agent.errors;
+    }
+    const activeGoal = this.goal && (this.goal.status === "planning" || this.goal.status === "running");
+    const main: PcView = {
+      id: "main",
+      name: "CadoBoard Main",
+      role: "main",
+      host: config.host === "127.0.0.1" ? "localhost" : config.host,
+      platform: `${process.platform} ${process.arch} · node ${process.versions.node}`,
+      state: !this.booted ? "offline" : this.busy ? "busy" : "main",
+      online: this.booted,
+      powered: components.length > 0 && components.every((component) => component.access),
+      lastSeen: Date.now(),
+      components,
+      tasks: requests,
+      tokens: this.totalAgentTokens(),
+      errors,
+      ...(activeGoal ? { currentTask: short(this.goal!.text, 120) } : {}),
+    };
+    return [main, ...this.workerHub.view()];
+  }
+
+  /* --------------------------- free-tier offers --------------------------- */
+
+  offersView(): OffersView {
+    return this.offerStore.view();
+  }
+
+  private emitOffers(): void {
+    this.emitEvent({ type: "offers", offers: this.offerStore.view() });
+  }
+
+  /* ------------------------- LAN worker PCs (bridge) ------------------------- */
+
+  registerWorker(input: {
+    name: string;
+    host?: string;
+    platform?: string;
+    components?: unknown;
+  }): { ok: boolean; id?: string; heartbeatMs?: number; reason?: string } {
+    const result = this.workerHub.register(input);
+    if (result.ok) {
+      const pcs = this.pcsView();
+      const pc = pcs.find((entry) => entry.id === result.id);
+      this.log(
+        "info",
+        `worker PC joined: ${pc?.name ?? input.name} from ${input.host ?? "lan"} · ${pc?.components.length ?? 0} components · ${pc?.powered ? "powered" : "incomplete"}`,
+      );
+      this.emitEvent({ type: "pcs", pcs });
+    }
+    return result;
+  }
+
+  workerHeartbeat(id: string): boolean {
+    return this.workerHub.heartbeat(id);
+  }
+
+  workerClaim(
+    id: string,
+  ): Promise<{ id: string; brief: string; system: string; goalId?: string; goalText?: string } | null | undefined> {
+    return this.workerHub.claim(id);
+  }
+
+  workerResult(id: string, raw: Record<string, unknown>): boolean {
+    const result: WorkerResult = {
+      taskId: String(raw.taskId ?? ""),
+      ok: raw.ok === true,
+      text: typeof raw.text === "string" ? raw.text : "",
+      tokens: Number.isFinite(Number(raw.tokens)) ? Number(raw.tokens) : 0,
+      ms: Number.isFinite(Number(raw.ms)) ? Number(raw.ms) : 0,
+      ...(typeof raw.error === "string" ? { error: raw.error.slice(0, 400) } : {}),
+      ...(typeof raw.model === "string" ? { model: raw.model.slice(0, 120) } : {}),
+    };
+    const accepted = this.workerHub.resolve(id, result);
+    if (accepted && !result.ok) {
+      this.log("warn", `worker task failed: ${result.error ?? "unknown error"}`, this.workerHub.view().find((pc) => pc.id === id)?.name);
+    }
+    return accepted;
+  }
+
+  /**
+   * Research public provider pages for legitimate free tiers using the NIC's
+   * web lookup. Bounded to one call, never touches credentials.
+   */
+  async researchOffers(): Promise<{ ok: boolean; added: number; reason?: string }> {
+    if (config.dry) {
+      return {
+        ok: false,
+        added: 0,
+        reason: "live web research needs a Kado key (the board is in dry mode) — the curated catalog is still available",
+      };
+    }
+    if (!this.booted) return { ok: false, added: 0, reason: "board is still booting" };
+    if (this.busy) return { ok: false, added: 0, reason: "bus busy — wait for the current run" };
+    const nic = this.registry.agents.get("nic");
+    if (!nic) return { ok: false, added: 0, reason: "NIC agent missing" };
+
+    this.setBusy(true);
+    this.setAgent("nic", { state: "busy", task: "research free API tiers" });
+    this.log("bus", "operator → nic: research public free-tier API offers", "nic");
+    const pending = this.offerStore.research(async (prompt) => {
+      const res = await this.call({
+        agent: "nic",
+        purpose: "research",
+        system: nic.system,
+        user: prompt,
+        meta: { research: "offers", web: true },
+        maxTokens: 900,
+        web: true,
+      });
+      return res.text;
+    });
+    this.emitOffers();
+    try {
+      const result = await pending;
+      if (result.ok) {
+        this.log("info", `free-tier research: +${result.added} offer${result.added === 1 ? "" : "s"} from public pages`);
+      } else {
+        this.log("warn", `free-tier research: ${result.reason ?? "failed"}`);
+      }
+      return result;
+    } catch (error) {
+      return { ok: false, added: 0, reason: (error as Error).message };
+    } finally {
+      this.setAgent("nic", { state: "idle", task: undefined });
+      this.emitOffers();
+      this.setBusy(false);
+    }
   }
 
   private openaiView(): OpenAiView {
@@ -218,6 +447,28 @@ export class Simulation {
     if (this.busy === value) return;
     this.busy = value;
     this.emitEvent({ type: "busy", busy: value });
+    this.emitEvent({ type: "pcs", pcs: this.pcsView() });
+  }
+
+  /** Depth-copied goal view so queued trace steps never alias live state. */
+  private goalView(goal: GoalView | null): GoalView | null {
+    if (!goal) return null;
+    return {
+      ...goal,
+      ...(goal.think
+        ? {
+            think: {
+              ...goal.think,
+              criteria: [...goal.think.criteria],
+              steps: goal.think.steps.map((step) => ({ ...step })),
+            },
+          }
+        : {}),
+    };
+  }
+
+  private emitGoal(goal: GoalView): void {
+    this.emitEvent({ type: "goal", goal: this.goalView(goal)! });
   }
 
   /* ----------------------------- clock ----------------------------- */
@@ -229,6 +480,10 @@ export class Simulation {
 
       if (this.tick % 5 === 0) {
         this.bus.send({ src: "clock", dst: "chipset", kind: "DMA", label: "TSC refresh" });
+      }
+      if (this.tick % 4 === 0) {
+        this.workerHub.tick();
+        this.emitEvent({ type: "pcs", pcs: this.pcsView() });
       }
       if (this.tick % 9 === 0) {
         this.bus.send({ src: "chipset", dst: "psu", kind: "POWER", label: "rail poll" });
@@ -486,6 +741,7 @@ export class Simulation {
     this.assignments[id] = value;
     await writeJsonMap(config.dirs.agentModels, this.assignments);
     this.emitEvent({ type: "assignments", assignments: this.effectiveAssignments() });
+    this.emitEvent({ type: "pcs", pcs: this.pcsView() });
     this.log("info", `${id} routed to ${this.resolveAssignment(id).label}`, id);
     return { ok: true };
   }
@@ -796,10 +1052,17 @@ export class Simulation {
       status: "planning",
       round: 0,
       startedAt: now,
+      think: {
+        attempts: 0,
+        maxAttempts: config.think.maxAttempts,
+        score: 0,
+        criteria: [],
+        steps: [],
+      },
     };
 
     this.goal = goal;
-    this.emitEvent({ type: "goal", goal: { ...goal } });
+    this.emitGoal(goal);
     this.setBusy(true);
     this.chatActive = {
       conversationId: activeConversation.id,
@@ -880,10 +1143,17 @@ export class Simulation {
       status: "planning",
       round: 0,
       startedAt: Date.now(),
+      think: {
+        attempts: 0,
+        maxAttempts: config.think.maxAttempts,
+        score: 0,
+        criteria: [],
+        steps: [],
+      },
     };
 
     this.goal = goal;
-    this.emitEvent({ type: "goal", goal: { ...goal } });
+    this.emitGoal(goal);
     this.setBusy(true);
 
     void this.execute(goal)
@@ -917,6 +1187,36 @@ export class Simulation {
       this.blackboard.set("chat:history", "(none — standalone goal run)", "operator");
     }
 
+    const think: ThinkView =
+      goal.think ?? {
+        attempts: 0,
+        maxAttempts: config.think.maxAttempts,
+        score: 0,
+        criteria: [],
+        steps: [],
+      };
+    goal.think = think;
+    const maxAttempts = think.maxAttempts;
+
+    const step = (
+      phase: ThinkPhase,
+      title: string,
+      detail?: string,
+      extra?: { verdict?: "pass" | "fail"; score?: number; tokens?: number },
+    ): void => {
+      const entry: ThinkStep = {
+        n: think.steps.length + 1,
+        phase,
+        title,
+        ...(detail ? { detail: short(detail, 420) } : {}),
+        ...(extra ?? {}),
+        at: Date.now(),
+      };
+      think.steps.push(entry);
+      if (think.steps.length > 80) think.steps.splice(0, think.steps.length - 80);
+      this.emitGoal(goal);
+    };
+
     await this.bus.deliver({
       src: "nic",
       dst: "cpu",
@@ -924,11 +1224,19 @@ export class Simulation {
       label: short(goal.text, 34),
     });
 
-    const queue = await this.decompose(goal, chatHistory, folder);
+    step("plan", "Decomposing the goal", "BIOS is mapping the goal onto the board and writing success criteria");
+    const decomposed = await this.decompose(goal, chatHistory, folder);
+    const queue = decomposed.queue;
+    think.criteria = decomposed.criteria;
     if (queue.length === 0) {
       this.fail(goal, new Error("BIOS produced no dispatchable tasks"));
       return;
     }
+    step(
+      "plan",
+      "Goal mapped onto the board",
+      `${queue.length} unit(s) · criteria: ${decomposed.criteria.join(" | ")}`,
+    );
 
     this.log(
       "bus",
@@ -937,42 +1245,281 @@ export class Simulation {
     );
 
     let notes: string[] = [];
+    let researchCalls = 0;
+    let needsResearch = config.think.research && needsResearchFor(goal.text);
+    let pendingResult = "";
 
-    for (let round = 1; round <= config.maxRounds; round += 1) {
-      goal.round = round;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      think.attempts = attempt;
+      goal.round = attempt;
       goal.status = "running";
-      this.emitEvent({ type: "goal", goal: { ...goal } });
-      this.log("info", `cycle ${round}/${config.maxRounds}`);
+      this.emitGoal(goal);
+      this.log("info", `thinking attempt ${attempt}/${maxAttempts}`);
 
-      const next = await this.plan(round, queue, folder);
-      if (next.length === 0 && notes.length === 0) break;
+      if (needsResearch && researchCalls < config.think.researchCallsPerRun) {
+        const query =
+          attempt === 1
+            ? goal.text
+            : `${goal.text} — verify current public facts that close these gaps: ${think.critique ?? "unverified details"}`;
+        const researchBefore = this.totalAgentTokens();
+        step("research", `Researching current facts (attempt ${attempt})`, short(query, 200));
+        try {
+          const answer = await this.research(goal, query, attempt);
+          const entry = think.steps[think.steps.length - 1];
+          if (entry) {
+            entry.detail = short(answer, 500);
+            entry.tokens = Math.max(0, this.totalAgentTokens() - researchBefore);
+          }
+          researchCalls += 1;
+          needsResearch = false;
+          this.emitGoal(goal);
+        } catch (error) {
+          const entry = think.steps[think.steps.length - 1];
+          if (entry) {
+            entry.verdict = "fail";
+            entry.detail = `research failed: ${(error as Error).message}`;
+          }
+          this.log("warn", `research step failed: ${(error as Error).message}`, "nic");
+          this.emitGoal(goal);
+        }
+      }
 
-      await Promise.all(next.map((item) => this.dispatch(item, round, folder)));
+      const next = await this.plan(attempt, queue, folder);
+      step(
+        "plan",
+        `Attempt ${attempt}: dispatch ${next.length} unit(s)`,
+        next.map((item) => `${item.agent}: ${item.title}`).join(" · "),
+      );
+
+      const tokensBefore = this.totalAgentTokens();
+      await Promise.all(next.map((item) => this.dispatch(item, attempt, folder)));
+      const spent = Math.max(0, this.totalAgentTokens() - tokensBefore);
+      this.blackboard.set("think:attempt", String(attempt), "cpu");
       notes = this.blackboard.notes();
+      const actEntry = think.steps[think.steps.length - 1];
+      if (actEntry) actEntry.tokens = spent;
 
-      const verdict = await this.synthesise(round, notes, folder);
-      if (verdict.done && (!folder || queue.every((item) => item.done))) {
-        goal.status = "done";
-        goal.result = verdict.result;
-        this.emitEvent({ type: "goal", goal: { ...goal } });
-        this.bus.send({ src: "cpu", dst: "nic", kind: "RESPONSE", label: "result out" });
-        this.log("info", `goal complete: ${short(verdict.result, 150)}`);
-        return;
+      const verdict = await this.critique(attempt, notes, think.criteria, folder);
+      think.score = verdict.score;
+      if (!verdict.pass) think.critique = verdict.critique;
+      step(
+        "critique",
+        verdict.pass
+          ? `Critic passed (${verdict.score}/100)`
+          : `Critic: not done yet (${verdict.score}/100)`,
+        verdict.pass
+          ? verdict.result || "all criteria met"
+          : [verdict.critique, ...verdict.gaps].filter(Boolean).join(" · "),
+        { verdict: verdict.pass ? "pass" : "fail", score: verdict.score },
+      );
+
+      if (verdict.pass) {
+        pendingResult = verdict.result;
+        if (queue.every((item) => item.done)) {
+          goal.status = "done";
+          goal.result = verdict.result;
+          delete think.critique;
+          step("done", "Goal verified", short(verdict.result, 240), {
+            verdict: "pass",
+            score: verdict.score,
+          });
+          this.emitGoal(goal);
+          this.bus.send({ src: "cpu", dst: "nic", kind: "RESPONSE", label: "result out" });
+          this.log("info", `goal verified after ${attempt} attempt(s): ${short(verdict.result, 150)}`);
+          return;
+        }
+        // The critic is satisfied, but queued units remain: dispatch them next attempt.
+        continue;
+      }
+
+      if (attempt >= maxAttempts) break;
+
+      // Refine: fold the critic's gaps into remaining briefs and add retry units.
+      const gaps =
+        verdict.gaps.length > 0
+          ? verdict.gaps
+          : [verdict.critique || "the goal is not yet satisfied"];
+      for (const item of queue.filter((entry) => !entry.done)) {
+        item.brief = refineBrief(item.brief, gaps, attempt);
+      }
+      const fresh: QueueItem[] = [];
+      for (const [index, entry] of verdict.next.entries()) {
+        if (!this.registry.agents.has(entry.agent)) continue;
+        fresh.push({
+          id: `retry${attempt}-${index + 1}`,
+          title: short(entry.title || entry.brief, 60),
+          agent: entry.agent,
+          brief: refineBrief(entry.brief || entry.title, gaps, attempt),
+          done: false,
+        });
+      }
+      if (fresh.length === 0 && queue.every((entry) => entry.done)) {
+        const retry = await this.retryBrief(goal, gaps, notes, attempt);
+        fresh.push({
+          id: `retry${attempt}`,
+          title: short(retry.title || "Close critic gaps", 60),
+          agent: this.registry.agents.has(retry.agent) ? retry.agent : "cpu",
+          brief: refineBrief(retry.brief, gaps, attempt),
+          done: false,
+        });
+      }
+      if (fresh.length > 0) {
+        step(
+          "refine",
+          `Refining for attempt ${attempt + 1}`,
+          fresh.map((item) => `${item.agent}: ${short(item.brief, 140)}`).join(" · "),
+        );
+        queue.push(...fresh);
+        if (
+          researchCalls < config.think.researchCallsPerRun &&
+          /current|latest|recent|up.to.date|verify|search|look ?up|source|today|price/i.test(
+            [verdict.critique, ...gaps].join(" "),
+          )
+        ) {
+          needsResearch = true;
+        }
+      } else if (queue.every((entry) => entry.done)) {
+        break;
       }
     }
 
     goal.status = "done";
     goal.result =
-      this.blackboard.notes().slice(-1)[0] ??
-      "Cycle budget exhausted before the board reached consensus.";
-    this.emitEvent({ type: "goal", goal: { ...goal } });
-    this.log("warn", "cycle budget exhausted — reporting partial result");
+      pendingResult ||
+      this.blackboard.notes().slice(-1)[0] ||
+      "Attempt budget exhausted before the board could verify the goal.";
+    step("stop", "Attempt budget exhausted", short(goal.result, 240), {
+      verdict: "fail",
+      score: think.score,
+    });
+    this.emitGoal(goal);
+    this.log(
+      "warn",
+      `attempt budget exhausted after ${think.attempts}/${maxAttempts} — reporting unverified result`,
+    );
+  }
+
+  /**
+   * One live research step through the NIC (Kado web lookup). Public sources
+   * only; the prompt explicitly forbids credential collection or signup bots.
+   */
+  private async research(goal: GoalView, query: string, attempt: number): Promise<string> {
+    const nic = this.registry.agents.get("nic");
+    if (!nic) throw new Error("NIC agent missing");
+    this.setAgent("nic", { state: "busy", task: "research current public facts" });
+    this.bus.send({ src: "cpu", dst: "nic", kind: "REQUEST", label: "research" });
+    try {
+      const res = await this.call({
+        agent: "nic",
+        purpose: "research",
+        system: nic.system,
+        user: [
+          `THINKING ATTEMPT ${attempt} of ${config.think.maxAttempts}`,
+          "",
+          "RESEARCH REQUEST",
+          query,
+          "",
+          "OPERATOR GOAL",
+          goal.text,
+          "",
+          "Use public web lookup for current facts. Only public, legitimate sources: never collect, reuse or expose credentials or leaked keys, and never automate account signups. Name your sources briefly where you can.",
+          "",
+          "BLACKBOARD",
+          this.blackboard.digest(1800),
+        ].join("\n"),
+        meta: { attempt, goal: goal.text, research: true },
+        maxTokens: 800,
+        web: true,
+      });
+      this.blackboard.set(`research:a${attempt}`, short(res.text, 3500), "nic");
+      this.blackboard.set("research", short(res.text, 3500), "nic");
+      const view = this.agents.get("nic");
+      if (view) {
+        view.tokens += res.tokens;
+        view.requests += 1;
+      }
+      this.bus.send({
+        src: "nic",
+        dst: "cpu",
+        kind: "RESPONSE",
+        label: `${res.tokens} tok`,
+        tokens: res.tokens,
+      });
+      this.setAgent("nic", {
+        state: "idle",
+        task: undefined,
+        last: short(res.text, 200),
+      });
+      this.log("info", `nic research → ${short(res.text, 140)}`, "nic");
+      return res.text;
+    } catch (error) {
+      const view = this.agents.get("nic");
+      if (view) view.errors += 1;
+      this.setAgent("nic", {
+        state: "error",
+        task: undefined,
+        last: (error as Error).message,
+      });
+      throw error;
+    }
+  }
+
+  /** Ask CPU0 for one focused retry unit when the critic left no concrete next step. */
+  private async retryBrief(
+    goal: GoalView,
+    gaps: string[],
+    notes: string[],
+    attempt: number,
+  ): Promise<{ title: string; agent: string; brief: string }> {
+    const fallback = {
+      title: "Close critic gaps",
+      agent: "cpu",
+      brief: `Close these gaps against the goal "${goal.text}": ${gaps.join("; ")}`,
+    };
+    const cpu = this.registry.agents.get("cpu");
+    if (!cpu) return fallback;
+    this.setAgent("cpu", { state: "busy", task: `attempt ${attempt} critique` });
+    try {
+      const res = await this.call({
+        agent: "cpu",
+        purpose: "plan",
+        system: cpu.system,
+        user: [
+          `ATTEMPT ${attempt} of ${config.think.maxAttempts} — the critic did not accept the work.`,
+          "",
+          "OPERATOR GOAL",
+          goal.text,
+          "",
+          "CRITIC GAPS",
+          gaps.map((gap, index) => `${index + 1}. ${gap}`).join("\n"),
+          "",
+          "RECENT EVIDENCE",
+          notes.slice(-4).join("\n").slice(0, 1500),
+          "",
+          'Choose the one chip and write one refined unit brief that closes the gaps. Return JSON: {"next":[{"agent":"...","title":"...","brief":"..."}]}',
+        ].join("\n"),
+        meta: { retry: true, gaps, attempt, goal: goal.text },
+        maxTokens: 500,
+      });
+      const parsed = parseJson<{ next?: { agent?: string; title?: string; brief?: string }[] }>(res.text);
+      const pick = Array.isArray(parsed?.next) ? parsed!.next[0] : undefined;
+      if (pick?.brief) {
+        return {
+          title: String(pick.title ?? "Close critic gaps"),
+          agent: String(pick.agent ?? "cpu").trim().toLowerCase(),
+          brief: String(pick.brief),
+        };
+      }
+    } finally {
+      this.setAgent("cpu", { state: "idle", task: undefined });
+    }
+    return fallback;
   }
 
   private fail(goal: GoalView, error: unknown): void {
     goal.status = "error";
     goal.error = (error as Error).message;
-    this.emitEvent({ type: "goal", goal: { ...goal } });
+    this.emitGoal(goal);
 
     if (error instanceof BudgetError) {
       this.log("warn", `PSU refused work: ${error.message}`);
@@ -985,7 +1532,11 @@ export class Simulation {
 
   /* --------------------------- reasoning --------------------------- */
 
-  private async decompose(goal: GoalView, chatHistory?: string, folder?: ScopedFolder): Promise<QueueItem[]> {
+  private async decompose(
+    goal: GoalView,
+    chatHistory?: string,
+    folder?: ScopedFolder,
+  ): Promise<{ queue: QueueItem[]; criteria: string[] }> {
     const bios = this.registry.agents.get("bios");
     if (!bios) throw new Error("BIOS agent missing");
 
@@ -1022,7 +1573,8 @@ export class Simulation {
             ]
           : []),
         "",
-        "Return the task graph as JSON.",
+        "Also write 1-5 concrete, testable success criteria in `criteria` — what must be true for a strict critic to accept the goal as actually achieved. Include real verification (evidence/sources/files) where the goal needs it.",
+        "Return the task graph as JSON: {\"summary\":\"...\",\"criteria\":[\"...\"],\"tasks\":[{\"id\":\"t1\",\"title\":\"...\",\"agent\":\"...\",\"brief\":\"...\"}]}.",
       ].join("\n"),
       meta: { goal: goal.text, folder: !!folder },
       maxTokens: 700,
@@ -1031,7 +1583,7 @@ export class Simulation {
     this.setAgent("bios", { state: "idle", task: undefined });
     this.setAgent("cpu", { state: "idle", task: undefined });
 
-    const parsed = parseJson<{ summary?: string; tasks?: any[] }>(res.text);
+    const parsed = parseJson<{ summary?: string; tasks?: any[]; criteria?: unknown }>(res.text);
     const tasks = Array.isArray(parsed?.tasks) ? parsed!.tasks : [];
 
     const queue: QueueItem[] = [];
@@ -1047,9 +1599,25 @@ export class Simulation {
       });
     }
 
-    if (parsed?.summary) this.blackboard.set("bios:summary", String(parsed.summary), "bios");
+    let criteria = Array.isArray(parsed?.criteria)
+      ? parsed!.criteria
+          .map((entry) => String(entry ?? "").replace(/\s+/g, " ").trim())
+          .filter(Boolean)
+          .slice(0, 6)
+      : [];
+    if (criteria.length === 0) {
+      criteria = [
+        `The answer or result directly satisfies: ${short(goal.text, 140)}`,
+        ...(folder
+          ? ["If files were requested, they exist in the active build folder and the reply explains how to open or run them"]
+          : ["Supporting evidence is verified rather than assumed"]),
+      ];
+    }
 
-    return queue;
+    if (parsed?.summary) this.blackboard.set("bios:summary", String(parsed.summary), "bios");
+    this.blackboard.set("bios:criteria", criteria.join(" | "), "bios");
+
+    return { queue, criteria };
   }
 
   private async plan(round: number, queue: QueueItem[], folder?: ScopedFolder): Promise<QueueItem[]> {
@@ -1066,15 +1634,15 @@ export class Simulation {
       purpose: "plan",
       system: cpu.system,
       user: [
-        `CYCLE ${round} of ${config.maxRounds}`,
+        `ATTEMPT ${round} of ${config.think.maxAttempts}`,
         "",
         "QUEUE",
-        remaining.map((item) => `- ${item.id} → ${item.agent}: ${item.title}`).join("\n"),
+        remaining.map((item) => `- ${item.id} → ${item.agent}: ${item.title}${item.done === false && item.id.startsWith("retry") ? `\n  refined brief: ${item.brief}` : ""}`).join("\n"),
         "",
         "BLACKBOARD",
         this.blackboard.digest(2000),
         "",
-        "Return JSON with the units to dispatch this cycle.",
+        "Pick the one or two units to dispatch this attempt. Retry units marked retry* should be prioritised. Return JSON {\"next\":[{\"id\":\"...\",\"agent\":\"...\",\"brief\":\"...\"}]}.",
       ].join("\n"),
       meta: { remaining, round },
       maxTokens: 600,
@@ -1101,26 +1669,53 @@ export class Simulation {
     return chosen.slice(0, 2);
   }
 
-  private async synthesise(
-    round: number,
+  /**
+   * Critic step of the thinking loop. CPU0 judges the evidence against the
+   * goal and BIOS criteria, scores it, names concrete gaps and proposes
+   * refined follow-up units when the bar is not met.
+   */
+  private async critique(
+    attempt: number,
     notes: string[],
+    criteria: string[],
     folder?: ScopedFolder,
-  ): Promise<{ done: boolean; result: string }> {
+  ): Promise<{
+    pass: boolean;
+    score: number;
+    result: string;
+    critique: string;
+    gaps: string[];
+    next: { agent: string; title: string; brief: string }[];
+  }> {
     const cpu = this.registry.agents.get("cpu");
-    if (!cpu) return { done: round >= 2, result: notes.slice(-1)[0] ?? "" };
+    if (!cpu) {
+      const pass = notes.length > 0;
+      return {
+        pass,
+        score: pass ? 70 : 0,
+        result: notes.slice(-1)[0] ?? "",
+        critique: pass ? "" : "no CPU to judge the work",
+        gaps: [],
+        next: [],
+      };
+    }
 
-    this.setAgent("cpu", { state: "busy", task: `cycle ${round} synthesis` });
+    this.setAgent("cpu", { state: "busy", task: `attempt ${attempt} critique` });
     const written = folder?.files() ?? [];
+    const passScore = config.think.passScore;
 
     const res = await this.call({
       agent: "cpu",
-      purpose: "synth",
+      purpose: "critic",
       system: cpu.system,
       user: [
-        `CYCLE ${round} of ${config.maxRounds}`,
+        `THINKING ATTEMPT ${attempt} of ${config.think.maxAttempts}`,
         "",
         "OPERATOR GOAL",
         this.goal?.text ?? "(unknown)",
+        "",
+        "SUCCESS CRITERIA (from BIOS)",
+        criteria.length > 0 ? criteria.map((entry, index) => `${index + 1}. ${entry}`).join("\n") : "(none supplied)",
         "",
         ...(folder
           ? [
@@ -1131,26 +1726,72 @@ export class Simulation {
               "",
             ]
           : []),
+        "RECENT WORK NOTES",
+        notes.slice(-6).join("\n").slice(0, 1800) || "(no notes yet)",
+        "",
         "BLACKBOARD",
         this.blackboard.digest(2400),
         "",
-        "Decide whether the goal is satisfied. Return JSON.",
+        `Act as a strict but fair critic. Score how completely the work satisfies the goal and criteria (0-100). Only pass at ${passScore}+ with real evidence; if something important is missing, unverified or shallow, fail it and say exactly what to do next.`,
+        'Return JSON: {"pass":true|false,"score":0-100,"result":"clean final answer for the operator when passing, otherwise empty","gaps":["concrete missing thing"],"next":[{"agent":"chip id","title":"short","brief":"refined unit brief"}]}',
       ].join("\n"),
       meta: {
-        round,
+        attempt,
         notes,
+        criteria,
+        passScore,
         ...(folder ? { folder: true, buildFiles: written } : {}),
       },
-      maxTokens: 600,
+      maxTokens: 700,
     });
 
     this.setAgent("cpu", { state: "idle", task: undefined });
 
-    const parsed = parseJson<{ done?: boolean; result?: string }>(res.text);
-    if (parsed && typeof parsed.done === "boolean") {
-      return { done: parsed.done, result: String(parsed.result ?? notes.slice(-1)[0] ?? "") };
+    const parsed = parseJson<{
+      pass?: boolean;
+      score?: number;
+      result?: string;
+      gaps?: unknown;
+      next?: unknown;
+    }>(res.text);
+
+    if (!parsed || typeof parsed.pass !== "boolean") {
+      return {
+        pass: false,
+        score: 0,
+        result: "",
+        critique: "critic returned an unreadable verdict",
+        gaps: ["the board could not verify the goal — restate the result against the criteria"],
+        next: [],
+      };
     }
-    return { done: round >= 2, result: notes.slice(-1)[0] ?? "No structured verdict returned." };
+
+    const score = Math.max(0, Math.min(100, Math.round(Number(parsed.score ?? (parsed.pass ? 100 : 0)))));
+    const gaps = Array.isArray(parsed.gaps)
+      ? parsed.gaps
+          .map((entry) => String(entry ?? "").replace(/\s+/g, " ").trim())
+          .filter(Boolean)
+          .slice(0, 5)
+      : [];
+    const next = Array.isArray(parsed.next)
+      ? parsed.next
+          .map((entry: any) => ({
+            agent: String(entry?.agent ?? "").trim().toLowerCase(),
+            title: String(entry?.title ?? "").trim(),
+            brief: String(entry?.brief ?? "").trim(),
+          }))
+          .filter((entry) => entry.brief || entry.title)
+          .slice(0, 2)
+      : [];
+    const pass = parsed.pass === true && score >= passScore;
+    return {
+      pass,
+      score,
+      result: String(parsed.result ?? "").trim() || notes.slice(-1)[0] || "",
+      critique: pass ? "" : gaps.join("; ") || `score ${score} is below the pass bar (${passScore})`,
+      gaps,
+      next,
+    };
   }
 
   /** Live board telemetry prepended to a chip's blackboard slice. */
@@ -1167,18 +1808,20 @@ export class Simulation {
 
   private async call(opts: {
     agent: string;
-    purpose: "bios" | "plan" | "synth";
+    purpose: "bios" | "plan" | "critic" | "research";
     system: string;
     user: string;
     meta: Record<string, any>;
     maxTokens: number;
+    web?: boolean;
   }): Promise<ChatResult> {
     const invoke = this.invokerFor(opts.agent);
     return invoke({
       purpose: opts.purpose,
-      json: true,
+      json: opts.purpose === "research" ? false : true,
       maxTokens: opts.maxTokens,
       temperature: 0.4,
+      ...(opts.web ? { web: true } : {}),
       messages: [
         { role: "system", content: opts.system },
         { role: "user", content: opts.user },
@@ -1203,14 +1846,47 @@ export class Simulation {
     this.setAgent(item.agent, { state: "busy", task: item.brief });
 
     try {
-      const result = await runTask({
-        manifest,
-        brief: item.brief,
-        context: this.contextSlice(1600),
-        invoke: this.invokerFor(item.agent),
-        tools: this.toolContext(item.agent, 0, folder),
-        goalText: folder ? this.goal?.text : undefined,
-      });
+      let result: { text: string; tokens: number } | undefined;
+      let workerName: string | undefined;
+
+      // Non-folder units may run on a real LAN worker PC when one is ready.
+      const worker = !folder ? this.workerHub.pickIdle() : undefined;
+      if (worker) {
+        try {
+          const remote: WorkerResult = await this.workerHub.dispatch(worker.id, {
+            id: uid("task"),
+            brief: item.brief,
+            system: manifest.system,
+            goalId: this.goal?.id,
+            goalText: this.goal?.text,
+          });
+          if (!remote.ok) throw new Error(remote.error ?? "worker task failed");
+          result = { text: remote.text, tokens: remote.tokens };
+          workerName = worker.name;
+        } catch (workerError) {
+          this.log(
+            "warn",
+            `worker ${worker.name} fallback → local dispatch: ${(workerError as Error).message}`,
+            item.agent,
+          );
+        }
+      }
+
+      if (!result) {
+        const local = await runTask({
+          manifest,
+          brief: item.brief,
+          context: this.contextSlice(1600),
+          invoke: this.invokerFor(item.agent),
+          tools: this.toolContext(item.agent, 0, folder),
+          goalText: folder ? this.goal?.text : undefined,
+        });
+        result = { text: local.text, tokens: local.tokens };
+      }
+
+      if (workerName) {
+        this.log("info", `${item.agent} ran on worker ${workerName}`);
+      }
 
       this.blackboard.set(`result:${item.agent}:r${round}`, result.text, item.agent);
 
@@ -1224,7 +1900,7 @@ export class Simulation {
         src: item.agent,
         dst: "cpu",
         kind: "RESPONSE",
-        label: `${result.tokens} tok`,
+        label: `${result.tokens} tok${workerName ? ` · via ${short(workerName, 18)}` : ""}`,
         tokens: result.tokens,
       });
       this.setAgent(item.agent, {
@@ -1547,6 +2223,7 @@ export class Simulation {
     this.blackboard.clear();
     this.goal = null;
     this.emitEvent({ type: "goal", goal: null });
+    this.emitEvent({ type: "pcs", pcs: this.pcsView() });
     for (const id of this.registry.agents.keys()) {
       this.setAgent(id, { state: "idle", task: undefined, last: undefined });
     }

@@ -332,6 +332,11 @@ export function ChatModal({
     : runFolder
       ? "whole board building files"
       : "whole board working";
+  const thinkNow = snap.goal?.think;
+  const thinkStep = thinkNow && thinkNow.steps.length > 0 ? thinkNow.steps[thinkNow.steps.length - 1] : null;
+  const thinkLabel = thinkNow && thinkNow.attempts > 0
+    ? `attempt ${thinkNow.attempts}/${thinkNow.maxAttempts} · critic ${thinkNow.score}/100${thinkStep ? ` · ${thinkStep.title}` : ""}`
+    : "";
   const suggestions = selectedFolder ? BUILD_SUGGESTIONS : SUGGESTIONS;
 
   return (
@@ -610,7 +615,7 @@ export function ChatModal({
                       >
                         {message.status === "error" ? "failed" : "answered"}
                       </span>
-                      {message.cycles ? <span>cycle {message.cycles}/4</span> : null}
+                      {message.cycles ? <span>attempts {message.cycles}</span> : null}
                       {typeof message.tokens === "number" ? (
                         <span>{message.tokens.toLocaleString()} tok</span>
                       ) : null}
@@ -660,13 +665,14 @@ export function ChatModal({
                       </span>
                       <span>
                         {phase}
-                        {snap.goal && snap.goal.status !== "planning"
-                          ? ` · cycle ${Math.max(1, snap.goal.round)}/4`
+                        {thinkNow && thinkNow.attempts > 0
+                          ? ` · attempt ${thinkNow.attempts}/${thinkNow.maxAttempts}`
                           : ""}
                         {workingAgents.length > 0 ? ` · ${workingAgents.join(", ")} active` : ""}
                       </span>
                       <b className="chat-elapsed">{elapsed.toFixed(1)}s</b>
                     </div>
+                    {thinkLabel && <div className="chat-pending-sub">{thinkLabel}</div>}
                     <div className="chat-pending-sub">
                       {lastMessage?.role === "user"
                         ? runFolder

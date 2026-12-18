@@ -97,6 +97,111 @@ export interface FreePoolView {
   lastError?: string;
 }
 
+/* ------------------------------ thinking mode ------------------------------ */
+
+export type ThinkPhase =
+  | "research"
+  | "plan"
+  | "act"
+  | "critique"
+  | "refine"
+  | "done"
+  | "stop";
+
+export interface ThinkStep {
+  n: number;
+  phase: ThinkPhase;
+  title: string;
+  detail?: string;
+  verdict?: "pass" | "fail";
+  score?: number;
+  at: number;
+  tokens?: number;
+}
+
+export interface ThinkView {
+  /** Completed plan → act → critique iterations. */
+  attempts: number;
+  maxAttempts: number;
+  /** Latest critic score 0–100. */
+  score: number;
+  /** Success criteria derived from the goal by BIOS. */
+  criteria: string[];
+  /** Latest critic gaps / refinement instruction, when not passed. */
+  critique?: string;
+  steps: ThinkStep[];
+}
+
+/* --------------------------- main + worker PCs --------------------------- */
+
+export type ComponentRole = "cpu" | "ram" | "nic" | "gpu" | "psu" | "hub";
+export type PcProvider = "kado" | "openai" | "free" | "none";
+
+export interface PcComponentView {
+  id: string;
+  role: ComponentRole;
+  name: string;
+  model: string;
+  provider: PcProvider;
+  /** Access is present (a key is held by that PC, or the model is keyless). Never a secret. */
+  access: boolean;
+  accessLabel: string;
+  state: "ready" | "missing" | "idle";
+  note?: string;
+}
+
+export type PcState = "main" | "online" | "busy" | "incomplete" | "offline";
+
+export interface PcView {
+  id: string;
+  name: string;
+  /** Main PC orchestrates; worker PCs execute tasks over the LAN. */
+  role: "main" | "worker";
+  host: string;
+  platform?: string;
+  state: PcState;
+  online: boolean;
+  /** Every component has access → the PC can switch on. */
+  powered: boolean;
+  lastSeen: number;
+  components: PcComponentView[];
+  tasks: number;
+  tokens: number;
+  errors: number;
+  currentTask?: string;
+}
+
+/* -------------------------- free-tier offers -------------------------- */
+
+export type OfferKind = "keyless" | "free-tier";
+
+export interface OfferView {
+  id: string;
+  name: string;
+  kind: OfferKind;
+  /** Public home/docs page. */
+  url: string;
+  /** Where the operator signs up for their own key (never automated). */
+  signup?: string;
+  /** Env vars to set in .env for the board / OpenAI-compatible rail. */
+  envVars?: string[];
+  /** Suggested OPENAI_BASE_URL when the provider is OpenAI-compatible. */
+  baseUrl?: string;
+  models: string[];
+  limits?: string;
+  notes: string;
+  source: "catalog" | "research";
+  /** Access this offer provides is already configured on this PC. */
+  configured: boolean;
+}
+
+export interface OffersView {
+  offers: OfferView[];
+  lastResearchAt?: number;
+  researching: boolean;
+  researchError?: string;
+}
+
 /* --------------------------------- chat --------------------------------- */
 
 export type ChatRole = "user" | "assistant";
@@ -253,6 +358,8 @@ export interface GoalView {
   result?: string;
   startedAt: number;
   error?: string;
+  /** Thinking loop: attempts, scores, criteria and per-step trace. */
+  think?: ThinkView;
 }
 
 export interface CacheEntry {
@@ -285,6 +392,10 @@ export interface Snapshot {
   /** Recently selected local build folders. */
   folders: FolderView[];
   board: BoardView;
+  /** Main PC first, then every worker PC that has registered over the LAN. */
+  pcs: PcView[];
+  /** Legitimate free-access offers (catalog + public research). */
+  offers: OffersView;
   goal: GoalView | null;
   cache: CacheEntry[];
   logs: LogEntry[];
@@ -316,6 +427,8 @@ export type ServerEvent =
   | { type: "folders"; folders: FolderView[] }
   | { type: "archive"; archive: ArchiveView }
   | { type: "boot"; line: BootLine }
+  | { type: "pcs"; pcs: PcView[] }
+  | { type: "offers"; offers: OffersView }
   | { type: "hello-miss"; reason: string };
 
 export type ClientMessage =

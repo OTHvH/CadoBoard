@@ -1,4 +1,5 @@
 import Fastify from "fastify";
+import { timingSafeEqual } from "node:crypto";
 import websocket from "@fastify/websocket";
 import fastifyStatic from "@fastify/static";
 import { existsSync } from "node:fs";
@@ -137,6 +138,73 @@ app.post("/api/subagent-model", async (request, reply) => {
   return result;
 });
 
+/* --------------------------- LAN worker PCs --------------------------- */
+
+/** Constant-time check of the shared worker token header. Never echoed back. */
+function workerAuthorized(request: { headers: Record<string, unknown> }): boolean {
+  const raw = request.headers["x-worker-token"];
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof value !== "string" || value.length === 0) return false;
+  const offered = Buffer.from(value, "utf8");
+  const expected = Buffer.from(config.workerToken, "utf8");
+  return offered.length === expected.length && timingSafeEqual(offered, expected);
+}
+
+app.get("/api/pcs", async () => ({ pcs: sim.snapshot().pcs }));
+
+app.post("/api/workers/register", async (request, reply) => {
+  if (!workerAuthorized(request)) return reply.code(401).send({ ok: false, reason: "unauthorised" });
+  const body = (request.body ?? {}) as {
+    name?: string;
+    host?: string;
+    platform?: string;
+    components?: unknown;
+  };
+  const result = sim.registerWorker({
+    name: String(body.name ?? ""),
+    host: typeof body.host === "string" ? body.host : undefined,
+    platform: typeof body.platform === "string" ? body.platform : undefined,
+    components: body.components,
+  });
+  if (!result.ok) return reply.code(400).send(result);
+  return result;
+});
+
+app.post("/api/workers/heartbeat", async (request, reply) => {
+  if (!workerAuthorized(request)) return reply.code(401).send({ ok: false, reason: "unauthorised" });
+  const body = request.body as { id?: string } | undefined;
+  if (!sim.workerHeartbeat(String(body?.id ?? ""))) {
+    return reply.code(404).send({ ok: false, reason: "unknown worker — re-register" });
+  }
+  return { ok: true };
+});
+
+app.post("/api/workers/claim", async (request, reply) => {
+  if (!workerAuthorized(request)) return reply.code(401).send({ ok: false, reason: "unauthorised" });
+  const body = request.body as { id?: string } | undefined;
+  const task = await sim.workerClaim(String(body?.id ?? ""));
+  if (task === undefined) return reply.code(404).send({ ok: false, reason: "unknown worker — re-register" });
+  return { ok: true, task };
+});
+
+app.post("/api/workers/result", async (request, reply) => {
+  if (!workerAuthorized(request)) return reply.code(401).send({ ok: false, reason: "unauthorised" });
+  const body = (request.body ?? {}) as Record<string, unknown>;
+  const accepted = sim.workerResult(String(body.id ?? ""), body);
+  if (!accepted) return reply.code(404).send({ ok: false, reason: "unknown worker or task" });
+  return { ok: true };
+});
+
+/* ------------------------- free-tier offers ------------------------- */
+
+app.get("/api/offers", async () => sim.offersView());
+
+app.post("/api/offers/research", async (_request, reply) => {
+  const result = await sim.researchOffers();
+  if (!result.ok) return reply.code(409).send(result);
+  return result;
+});
+
 app.get("/ws", { websocket: true }, (connection) => {
   const socket: any = (connection as any).socket ?? connection;
   sockets.add(socket);
@@ -208,6 +276,9 @@ const banner = [
   `  archive  ${config.dirs.archive}/events.jsonl`,
   `  chats    ${config.dirs.chatLog} (local, append-only)`,
   `  folders  ${config.dirs.folders} (recent build folders)`,
+  `  offers   ${config.dirs.offers} (free-tier research, no secrets)`,
+  `  lan      bind ${config.host}:${config.port}${config.host === "127.0.0.1" ? " (loopback only — set HOST=0.0.0.0 to accept LAN workers)" : ""}`,
+  `  workers  token ${process.env.WORKER_TOKEN ? "from WORKER_TOKEN env" : "generated in workspace/worker-token"} · run on another PC: npm run worker -- http://<this-pc-ip>:${config.port} "Worker PC"`,
   `  ui       http://localhost:5173  (dev)  ·  http://${config.host}:${config.port}  (built)`,
   "",
 ].join("\n");
