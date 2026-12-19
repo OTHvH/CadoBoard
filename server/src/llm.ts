@@ -23,7 +23,7 @@ export interface ChatResult {
   model: string;
 }
 
-export type Purpose = "bios" | "plan" | "work" | "critic" | "research";
+export type Purpose = "bios" | "plan" | "work" | "critic" | "research" | "brief";
 
 export interface ChatOptions {
   purpose: Purpose;
@@ -301,6 +301,26 @@ function dryAnswer(opts: ChatOptions): { text: string; toolCalls: ToolCall[] } {
             brief: `List the external inputs and outputs ${goal} requires, and flag what is missing.`,
           },
         ],
+      }),
+      toolCalls: [],
+    };
+  }
+
+  if (opts.purpose === "brief") {
+    const raw = String(meta.text ?? "the request").replace(/\s+/g, " ").trim();
+    const folder = meta.folder === true;
+    return {
+      text: JSON.stringify({
+        brief: [
+          `Goal: ${raw}`,
+          `Deliverable: a complete, verified result${folder ? " written into the selected project folder" : ""}.`,
+          "Acceptance: the board checks the result against its criteria; code is actually run; lists and facts appear in the reply.",
+          "Non-goals: no invented credentials, no leaked keys, no signup automation.",
+        ].join("\n"),
+        questions: [],
+        policy: /keys?|scrape|login/i.test(raw)
+          ? "Only keyless or free-tier public APIs are collected; no leaked keys and no automated signups."
+          : "",
       }),
       toolCalls: [],
     };

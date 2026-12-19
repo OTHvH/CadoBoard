@@ -209,7 +209,133 @@ app.post("/api/workers/result", async (request, reply) => {
   return { ok: true };
 });
 
-/* ------------------------- free-tier offers ------------------------- */
+/* ------------------- autonomy: grants & capability requests ------------------- */
+
+app.post("/api/capability", async (request, reply) => {
+  const body = request.body as
+    | { id?: string; decision?: string; scope?: string; answer?: string }
+    | undefined;
+  const decision = body?.decision === "allow" ? "allow" : "deny";
+  const scope = body?.scope === "project" ? "project" : "once";
+  const result = await sim.resolveCapability(
+    String(body?.id ?? ""),
+    decision,
+    scope,
+    typeof body?.answer === "string" ? body.answer : undefined,
+  );
+  if (!result.ok) return reply.code(409).send(result);
+  return result;
+});
+
+app.get("/api/permissions", async () => ({ permissions: sim.permissionsView() }));
+
+app.post("/api/permissions", async (request, reply) => {
+  const body = request.body as
+    | {
+        scope?: string;
+        exec?: boolean;
+        install?: boolean;
+        network?: boolean;
+        scripts?: boolean;
+      }
+    | undefined;
+  const scope = String(body?.scope ?? "global").trim() || "global";
+  const patch: { exec?: boolean; install?: boolean; network?: boolean; scripts?: boolean } = {};
+  for (const key of ["exec", "install", "network", "scripts"] as const) {
+    if (typeof body?.[key] === "boolean") patch[key] = body[key];
+  }
+  const permissions = await sim.setPermissions(scope, patch);
+  return { ok: true, permissions };
+});
+
+app.get("/api/audit", async () => ({ audit: sim.snapshot().audit }));
+
+/** Loopback only: the UI/operator on this PC can exercise the bench directly. */
+function loopback(request: { ip?: string; socket?: { remoteAddress?: string } }): boolean {
+  const ip = request.ip ?? request.socket?.remoteAddress ?? "";
+  return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
+}
+
+app.post("/api/bench/run", async (request, reply) => {
+  if (!loopback(request)) return reply.code(403).send({ ok: false, reason: "loopback only" });
+  const body = request.body as
+    | {
+        cmd?: string;
+        args?: unknown;
+        folder?: string;
+        cwd?: string;
+        timeoutMs?: number;
+        net?: boolean;
+      }
+    | undefined;
+  const result = await sim.benchRunDirect({
+    cmd: String(body?.cmd ?? ""),
+    args: Array.isArray(body?.args) ? body.args.map(String) : [],
+    ...(body?.folder ? { folder: String(body.folder) } : {}),
+    ...(body?.cwd ? { cwd: String(body.cwd) } : {}),
+    ...(typeof body?.timeoutMs === "number" ? { timeoutMs: body.timeoutMs } : {}),
+    ...(body?.net === true ? { net: true } : {}),
+  });
+  return result;
+});
+
+app.post("/api/brief", async (request, reply) => {
+  const body = request.body as { text?: string; folder?: string } | undefined;
+  const result = await sim.refinePrompt(String(body?.text ?? ""), body?.folder);
+  if (!result.ok) return reply.code(409).send(result);
+  return result;
+});
+
+/* ------------------------------- self-work ------------------------------- */
+
+app.get("/api/self", async () => sim.selfView());
+
+app.post("/api/self/audit", async () => ({ ok: true, self: await sim.selfAudit() }));
+
+app.post("/api/self/backlog", async (request, reply) => {
+  const body = request.body as
+    | { title?: string; detail?: string; kind?: string; priority?: number }
+    | undefined;
+  const result = await sim.addBacklogItem({
+    title: String(body?.title ?? ""),
+    detail: typeof body?.detail === "string" ? body.detail : "",
+    kind: typeof body?.kind === "string" ? body.kind : "feature",
+    priority: typeof body?.priority === "number" ? body.priority : 3,
+  });
+  if (!result.ok) return reply.code(409).send(result);
+  return result;
+});
+
+app.delete("/api/self/backlog", async (request, reply) => {
+  const body = request.body as { id?: string } | undefined;
+  const query = request.query as { id?: string } | undefined;
+  const result = await sim.removeBacklogItem(String(body?.id ?? query?.id ?? ""));
+  if (!result.ok) return reply.code(409).send(result);
+  return result;
+});
+
+app.post("/api/self/run", async (request, reply) => {
+  const body = request.body as { id?: string } | undefined;
+  const result = await sim.runSelfItem(body?.id ? String(body.id) : undefined);
+  if (!result.ok) return reply.code(409).send(result);
+  return result;
+});
+
+app.post("/api/self/apply", async (request, reply) => {
+  const body = request.body as { id?: string } | undefined;
+  const result = await sim.applySelfItem(String(body?.id ?? ""));
+  if (!result.ok) return reply.code(409).send(result);
+  return result;
+});
+
+app.post("/api/self/discard", async (request, reply) => {
+  const body = request.body as { id?: string } | undefined;
+  const result = await sim.discardSelfItem(String(body?.id ?? ""));
+  if (!result.ok) return reply.code(409).send(result);
+  return result;
+});
+
+/* ------------------------------ free-tier offers ------------------------------ */
 
 app.get("/api/offers", async () => sim.offersView());
 

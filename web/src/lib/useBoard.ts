@@ -47,6 +47,18 @@ function apply(state: Snapshot | null, event: ServerEvent): Snapshot | null {
     case "offers":
       return { ...state, offers: event.offers };
 
+    case "capability":
+      return { ...state, capability: event.request };
+
+    case "permissions":
+      return { ...state, permissions: event.permissions };
+
+    case "audit":
+      return { ...state, audit: event.audit };
+
+    case "self":
+      return { ...state, self: event.self };
+
     case "assignments":
       return { ...state, assignments: event.assignments };
 

@@ -4,10 +4,13 @@ const PHASE_LABEL: Record<ThinkStep["phase"], string> = {
   research: "research",
   plan: "plan",
   act: "act",
+  verify: "verify",
   critique: "critique",
   refine: "refine",
   retry: "retry",
+  need: "need",
   done: "done",
+  blocked: "blocked",
   stop: "stop",
 };
 
@@ -37,6 +40,10 @@ export function ThinkSummary({ think, compact }: { think: ThinkView; compact?: b
         </span>
         {latest && (
           <span className={`think-phase think-phase-${latest.phase}`}>{PHASE_LABEL[latest.phase]}</span>
+        )}
+        {think.verified === true && <span className="think-chip think-chip-ok">verified</span>}
+        {think.verified === false && (
+          <span className="think-chip think-chip-warn">unverified</span>
         )}
       </div>
       <div className="think-bar" role="progressbar" aria-valuenow={think.score} aria-valuemin={0} aria-valuemax={100}>
@@ -84,6 +91,45 @@ export function ThinkPanel({
               <li key={index}>{criterion}</li>
             ))}
           </ol>
+        </div>
+      )}
+
+      {think.stopReason && (
+        <div className="think-stop">
+          <span className="eyebrow">WHY IT STOPPED</span>
+          <p>{think.stopReason}</p>
+        </div>
+      )}
+
+      {think.budget && (
+        <div className="think-budget">
+          <span className="eyebrow">RUN BUDGET</span>
+          <p>
+            {think.budget.tokens.toLocaleString()} / {think.budget.limit.toLocaleString()} tokens
+            {think.verified === true
+              ? " · verified"
+              : think.verified === false
+                ? " · unverified"
+                : ""}
+          </p>
+        </div>
+      )}
+
+      {think.runs && think.runs.length > 0 && (
+        <div className="think-runs">
+          <span className="eyebrow">COMMANDS ACTUALLY RUN · TEST BENCH</span>
+          <ul>
+            {think.runs.map((run, index) => (
+              <li key={`${run.at}-${index}`} className={run.ok ? "think-run-ok" : "think-run-fail"}>
+                <code>{run.command}</code>
+                <span>
+                  exit {run.exitCode ?? "none"}
+                  {run.timedOut ? " · timed out" : ""} · {run.ms}ms
+                </span>
+                {run.output && <pre>{run.output}</pre>}
+              </li>
+            ))}
+          </ul>
         </div>
       )}
 

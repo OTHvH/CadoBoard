@@ -26,19 +26,34 @@ import type {
   ThinkPhase,
   ThinkStep,
   ThinkView,
+  BacklogItem,
+  ChatStatus,
+  PermissionView,
+  RunEvidence,
+  SelfView,
 } from "../../shared/types.ts";
 import { ArchiveStore } from "./archive.ts";
+import { runCommand } from "./bench.ts";
 import { Blackboard } from "./blackboard.ts";
 import { Bus } from "./bus.ts";
 import { ChatStore } from "./chatstore.ts";
-import { config } from "./config.ts";
+import { config, configExtra } from "./config.ts";
 import { FolderStore, ScopedFolder } from "./folders.ts";
 import { FreePool } from "./freepool.ts";
 import { BudgetError, Governor } from "./governor.ts";
 import { chat, LlmError, type ChatOptions, type ChatResult, type ProviderName } from "./llm.ts";
 import { OfferStore } from "./offers.ts";
+import { Permissions } from "./permissions.ts";
 import { loadSubagents, Registry, type SubagentManifest } from "./registry.ts";
 import { runTask, type ChatInvoker } from "./runtime.ts";
+import {
+  BacklogStore,
+  auditRepo,
+  createWorktree,
+  removeWorktree,
+  worktreeDiff,
+  type Worktree,
+} from "./self.ts";
 import { WorkerHub, type WorkerResult } from "./workers.ts";
 import { Workspace } from "./workspace.ts";
 import { parseJson, short, sleep, uid } from "./util.ts";
@@ -259,6 +274,25 @@ export class Simulation {
   private readonly workspace: Workspace;
   private readonly workerHub: WorkerHub;
   private readonly offerStore: OfferStore;
+  private readonly permissions: Permissions;
+  private readonly backlog: BacklogStore;
+
+  /** Self-improvement state (idle daemon + manual runs). */
+  private selfRunning = false;
+  private selfTimer?: NodeJS.Timeout;
+  private selfHealth: SelfView["health"] = { typecheck: "unknown" };
+  private selfLastAuditAt?: number;
+  private selfLastRunAt?: number;
+  private selfRunsDay = 0;
+  private selfRunsKey = "";
+  private selfTokensToday = 0;
+  private selfTokensKey = "";
+  private lastActivityAt = Date.now();
+  /** Capability-request context for the run currently in flight. */
+  private activeConversationId?: string;
+  private activeFolder?: string;
+  private runCommands = 0;
+  private runRunBudget = 0;
 
   private readonly agents = new Map<string, AgentView>();
   private readonly logs: LogEntry[] = [];
@@ -307,12 +341,16 @@ export class Simulation {
       this.emitEvent({ type: "pcs", pcs: this.pcsView() });
     });
     this.offerStore = new OfferStore(config.dirs.offers);
+    this.permissions = new Permissions((event) => this.emitEvent(event));
+    this.backlog = new BacklogStore(config.dirs.backlog);
   }
 
   async init(): Promise<void> {
     await this.workspace.init();
     await this.archive.init();
     await this.offerStore.load();
+    await this.permissions.load();
+    await this.backlog.load();
     this.chats = await this.chatStore.load();
     await this.folderStore.load();
     await this.loadSubagentRoster();
@@ -320,6 +358,7 @@ export class Simulation {
     await this.reloadAgents(true);
     this.startClock();
     void this.bootSequence();
+    this.startSelfLoop();
   }
 
   /* ----------------------------- archive ----------------------------- */
@@ -360,6 +399,10 @@ export class Simulation {
       board: this.board,
       pcs: this.pcsView(),
       offers: this.offerStore.view(),
+      capability: this.permissions.pendingView(),
+      permissions: this.permissions.view(),
+      audit: this.permissions.auditView(),
+      self: this.selfView(),
       goal: this.goalView(this.goal),
       cache: this.blackboard.list(),
       logs: this.logs.slice(-180),
@@ -631,6 +674,10 @@ export class Simulation {
               ...goal.think,
               criteria: [...goal.think.criteria],
               steps: goal.think.steps.map((step) => ({ ...step })),
+              ...(goal.think.runs
+                ? { runs: goal.think.runs.map((run) => ({ ...run })) }
+                : {}),
+              ...(goal.think.budget ? { budget: { ...goal.think.budget } } : {}),
             },
           }
         : {}),
@@ -1104,6 +1151,8 @@ export class Simulation {
       ...think,
       criteria: [...think.criteria],
       steps: think.steps.map((step) => ({ ...step })),
+      ...(think.runs ? { runs: think.runs.map((run) => ({ ...run })) } : {}),
+      ...(think.budget ? { budget: { ...think.budget } } : {}),
     };
   }
 
@@ -1142,7 +1191,12 @@ export class Simulation {
     if (recent.length === 0) return "";
     const lines = recent.map((message) => {
       const who = message.role === "user" ? "Operator" : "Board";
-      const failed = message.status === "error" ? " (failed)" : "";
+      const failed =
+        message.status === "unverified"
+          ? " (UNVERIFIED — not confirmed complete)"
+          : message.status === "error" || message.status === "failed" || message.status === "blocked"
+            ? " (failed)"
+            : "";
       return `${who}${failed}: ${short(message.text, 700)}`;
     });
     let text = lines.join("\n");
@@ -1270,33 +1324,39 @@ export class Simulation {
 
     void this.chatStore.save(activeConversation);
     this.emitChat(activeConversation, userMessage);
+    this.lastActivityAt = Date.now();
+    this.activeConversationId = activeConversation.id;
+    this.activeFolder = folder?.path;
+    this.runCommands = 0;
 
     let reply!: ChatMessage;
     const done = this.execute(goal, history, scoped)
       .catch((error) => this.fail(goal, error))
       .then(async () => {
         const at = Date.now();
-        const ok = goal.status === "done";
         const files = scoped?.files() ?? [];
         const wroteFiles = folder !== undefined && files.length > 0;
-        let replyText = ok
-          ? goal.result ?? "(no output)"
-          : `Board run failed: ${goal.error ?? "unknown error"}`;
-        if (ok && folder && !wroteFiles) {
-          replyText = `${replyText}\n\nNo files were written in ${folder.path}.`;
-        } else if (ok && folder && files.length > 0) {
-          const missing = files.filter((file) => !replyText.includes(file));
-          if (missing.length > 0) {
-            replyText = `${replyText}\n\nFiles written in ${folder.path}: ${files.join(", ")}`;
-          }
-        }
+        const status: ChatStatus =
+          goal.status === "done"
+            ? "done"
+            : goal.status === "blocked"
+              ? "blocked"
+              : goal.status === "failed" || goal.status === "error"
+                ? "failed"
+                : "unverified";
+        const replyText = this.composeReply({
+          goal,
+          status,
+          folderPath: folder?.path,
+          files: wroteFiles ? files : [],
+        });
         reply = {
           id: uid("msg"),
           role: "assistant",
           text: replyText,
           at,
           goalId: goal.id,
-          status: ok ? "done" : "error",
+          status,
           elapsedMs: Math.max(0, at - goal.startedAt),
           tokens: Math.max(0, this.totalAgentTokens() - tokensBefore),
           cycles: goal.round,
@@ -1317,7 +1377,12 @@ export class Simulation {
         }
         this.emitChat(activeConversation, reply);
       })
-      .finally(() => this.setBusy(false));
+      .finally(() => {
+        this.activeConversationId = undefined;
+        this.activeFolder = undefined;
+        this.setBusy(false);
+        this.lastActivityAt = Date.now();
+      });
 
     await done;
     return {
@@ -1329,6 +1394,86 @@ export class Simulation {
         ...(reply.think ? { think: this.cloneThink(reply.think) } : {}),
       },
     };
+  }
+
+  /**
+   * Build the operator-facing reply. "done" leads with the verified answer;
+   * every other status leads with what is missing, what actually ran and why
+   * the loop stopped — never a raw "(no output)" or leaked chip monologue.
+   */
+  private composeReply(opts: {
+    goal: GoalView;
+    status: ChatStatus;
+    folderPath?: string;
+    files: string[];
+  }): string {
+    const { goal, status, folderPath, files } = opts;
+    const think = goal.think;
+    const rawResult = (goal.result ?? "").trim();
+    const usable = rawResult.length > 0 && rawResult !== "(no output)";
+    const runs = think?.runs ?? [];
+    const runLines = runs.slice(-6).map((run) => {
+      const tail =
+        run.output && !run.ok ? `: ${short(run.output, 180)}` : "";
+      return `- ${run.command} → exit ${run.exitCode ?? "none"}${run.ok ? "" : " (failed)"}${tail}`;
+    });
+    const filesLine =
+      files.length > 0
+        ? `Files written in ${folderPath}: ${files.join(", ")}`
+        : folderPath
+          ? `No files were written in ${folderPath} this run.`
+          : "";
+
+    if (status === "done") {
+      const answer = usable
+        ? rawResult
+        : "The board verified the work against every criterion.";
+      const extras: string[] = [];
+      if (runLines.length > 0) extras.push(`Verified by running:\n${runLines.join("\n")}`);
+      if (filesLine) extras.push(filesLine);
+      return [answer, ...extras].join("\n\n");
+    }
+
+    if (status === "blocked") {
+      return [
+        "BLOCKED — the board needs something from you before it can continue.",
+        think?.stopReason ? `Waiting on: ${think.stopReason}` : "",
+        runLines.length ? `Ran so far:\n${runLines.join("\n")}` : "",
+        filesLine,
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+    }
+
+    if (status === "failed") {
+      return [
+        `Board run failed: ${goal.error ?? "unknown error"}`,
+        usable ? `Last result before the failure:\n${rawResult}` : "",
+        runLines.length ? `Ran:\n${runLines.join("\n")}` : "",
+        filesLine,
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+    }
+
+    // unverified
+    const parts: string[] = [
+      `UNVERIFIED — the critic did not confirm this is done (${think?.score ?? 0}/100).`,
+    ];
+    const gaps = think?.critique?.trim();
+    if (gaps) parts.push(`What is still missing: ${gaps}`);
+    if (think?.stopReason) parts.push(`Why the board stopped: ${think.stopReason}`);
+    if (runLines.length > 0) {
+      parts.push(`What actually ran:\n${runLines.join("\n")}`);
+    } else if (folderPath) {
+      parts.push("No command was run to verify the result.");
+    }
+    if (filesLine) parts.push(filesLine);
+    if (usable) parts.push(`What the board had so far:\n${rawResult}`);
+    parts.push(
+      "Nothing here is confirmed complete. Send a narrower request, or grant what it asked for, and retry.",
+    );
+    return parts.join("\n\n");
   }
 
   /** Remember the Board Chat thinking toggle on a conversation. */
@@ -1405,6 +1550,21 @@ export class Simulation {
       this.blackboard.set("chat:history", "(none — standalone goal run)", "operator");
     }
 
+    // Real on-disk snapshot of the project folder before anything is planned,
+    // so "what is in the folder" is answered from disk, not guessed.
+    if (folder) {
+      try {
+        const listing = await folder.tree({ depth: 3, limit: 160 });
+        this.blackboard.set("chat:folder", `${folder.root}\n${listing}`, "operator");
+      } catch (error) {
+        this.blackboard.set("chat:folder", `${folder.root}\n(could not list: ${(error as Error).message})`, "operator");
+      }
+    } else if (this.blackboard.keys().includes("chat:folder")) {
+      this.blackboard.set("chat:folder", "(no project folder selected for this run)", "operator");
+    }
+    this.runCommands = 0;
+    this.runRunBudget = 0;
+
     const think: ThinkView =
       goal.think ?? {
         mode: "think",
@@ -1470,6 +1630,13 @@ export class Simulation {
     let researchCalls = 0;
     let pendingResult = "";
     const researchWorthy = needsResearchFor(goal.text);
+    let stopReason = "";
+    const scores: number[] = [];
+    let prevGapKey = "";
+    let seenRuns = 0;
+    const runTokenBase = this.totalAgentTokens();
+    const budgetLimit = configExtra.run.tokenBudget;
+    const elapsedMs = (): number => Math.max(0, Date.now() - goal.startedAt);
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       think.attempts = attempt;
@@ -1477,6 +1644,17 @@ export class Simulation {
       goal.status = "running";
       this.emitGoal(goal);
       this.log("info", `thinking attempt ${attempt}/${maxAttempts}`);
+
+      const spentSoFar = Math.max(0, this.totalAgentTokens() - runTokenBase);
+      think.budget = { tokens: spentSoFar, limit: budgetLimit };
+      if (attempt > 1 && spentSoFar > budgetLimit) {
+        stopReason = `per-run token budget spent (${Math.round(spentSoFar / 1000)}k of ${Math.round(budgetLimit / 1000)}k)`;
+        break;
+      }
+      if (attempt > 1 && elapsedMs() > configExtra.run.maxMs) {
+        stopReason = `per-run time cap reached (${Math.round(configExtra.run.maxMs / 1000)}s)`;
+        break;
+      }
 
       if (attempt > 1) {
         step(
@@ -1540,6 +1718,19 @@ export class Simulation {
         next.map((item) => `${item.agent}: ${short(item.title, 48)}`).join(" · "),
         { tokens: spent },
       );
+      const runs = think.runs ?? [];
+      if (runs.length > seenRuns) {
+        const fresh = runs.slice(seenRuns);
+        seenRuns = runs.length;
+        step(
+          "verify",
+          `Ran ${fresh.length} command${fresh.length === 1 ? "" : "s"}`,
+          fresh
+            .map((run) => `${run.command} → exit ${run.exitCode ?? "none"}${run.ok ? "" : " (failed)"}`)
+            .join(" · "),
+          { verdict: fresh.every((run) => run.ok) ? "pass" : "fail" },
+        );
+      }
       this.blackboard.set("think:attempt", String(attempt), "cpu");
       notes = this.blackboard.notes();
 
@@ -1562,7 +1753,14 @@ export class Simulation {
         if (queue.every((item) => item.done)) {
           goal.status = "done";
           goal.result = verdict.result;
+          think.verified = true;
+          think.attempts = attempt;
+          think.budget = {
+            tokens: Math.max(0, this.totalAgentTokens() - runTokenBase),
+            limit: budgetLimit,
+          };
           delete think.critique;
+          delete think.stopReason;
           step("done", "Goal verified", short(verdict.result, 240), {
             verdict: "pass",
             score: verdict.score,
@@ -1576,7 +1774,35 @@ export class Simulation {
         continue;
       }
 
-      if (attempt >= maxAttempts) break;
+      if (attempt >= maxAttempts) {
+        stopReason = `attempt budget exhausted (${attempt}/${maxAttempts})`;
+        break;
+      }
+
+      // The same gap twice means retrying cannot close it: report a capability
+      // gap instead of burning the rest of the budget on identical retries.
+      const gapKey = (verdict.gaps.length > 0 ? verdict.gaps : [verdict.critique])
+        .join(" ")
+        .toLowerCase()
+        .replace(/[^a-z0-9 ]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 220);
+      if (gapKey && gapKey === prevGapKey) {
+        stopReason = `the same gap survived two attempts: ${short(
+          verdict.gaps[0] ?? verdict.critique ?? "unresolved",
+          140,
+        )} — likely a missing capability, not a wording problem`;
+        break;
+      }
+      prevGapKey = gapKey;
+
+      const prevBest = scores.length > 0 ? Math.max(...scores) : 0;
+      scores.push(think.score);
+      if (attempt >= 2 && think.score < prevBest + configExtra.run.stallDelta) {
+        stopReason = `critic score stalled (${prevBest} → ${think.score}, needs +${configExtra.run.stallDelta})`;
+        break;
+      }
 
       // Refine: fold the critic's gaps into remaining briefs and add retry units.
       const gaps =
@@ -1619,15 +1845,24 @@ export class Simulation {
       }
     }
 
-    goal.status = "done";
-    goal.result =
-      pendingResult ||
-      this.blackboard.notes().slice(-1)[0] ||
-      "Attempt budget exhausted before the board could verify the goal.";
+    // The budget ran out (or a guard stopped the loop) without a passing critic:
+    // report the run honestly as unverified instead of claiming "done".
+    goal.status = "unverified";
+    think.verified = false;
+    think.stopReason =
+      stopReason ||
+      (mode === "quick"
+        ? "quick mode makes one pass and the critic did not pass it"
+        : "the critic did not pass the goal");
+    think.budget = {
+      tokens: Math.max(0, this.totalAgentTokens() - runTokenBase),
+      limit: budgetLimit,
+    };
+    goal.result = pendingResult;
     step(
       "stop",
-      mode === "quick" ? "Quick mode — single attempt reported" : "Attempt budget exhausted",
-      short(goal.result, 240),
+      mode === "quick" ? "Quick mode — not verified" : "Not verified",
+      short(think.stopReason, 240),
       {
         verdict: "fail",
         score: think.score,
@@ -1636,9 +1871,7 @@ export class Simulation {
     this.emitGoal(goal);
     this.log(
       "warn",
-      mode === "quick"
-        ? "quick mode finished after one attempt — reporting unverified result"
-        : `attempt budget exhausted after ${think.attempts}/${maxAttempts} — reporting unverified result`,
+      `goal NOT verified (critic ${think.score}/100 after ${think.attempts}/${maxAttempts} attempt(s)): ${short(think.stopReason, 140)}`,
     );
   }
 
@@ -1760,8 +1993,12 @@ export class Simulation {
   }
 
   private fail(goal: GoalView, error: unknown): void {
-    goal.status = "error";
+    goal.status = "failed";
     goal.error = (error as Error).message;
+    if (goal.think) {
+      goal.think.verified = false;
+      goal.think.stopReason = (error as Error).message;
+    }
     this.emitGoal(goal);
 
     if (error instanceof BudgetError) {
@@ -1813,10 +2050,14 @@ export class Simulation {
               "",
               "ACTIVE BUILD FOLDER",
               "This is a folder run. For a build or edit request, assign 1–3 units that write complete working files with write_file, with one owner per file. For a small project prefer one implementation unit to keep its files consistent. Follow-up edits should inspect the existing files first. For questions about the project, inspect and answer without editing.",
+              "",
+              "PROJECT FILES ON DISK (snapshot taken before this run)",
+              short(this.blackboard.get("chat:folder") ?? "(folder listing unavailable)", 1400),
+              "Answer 'what is in the folder' from this snapshot; never say the folder is empty unless it says so. A TEST BENCH is available to units in folder runs: the run tool executes node, npm install/run/test, python and read-only git so the board can actually verify its work.",
             ]
           : []),
         "",
-        "Also write 1-5 concrete, testable success criteria in `criteria` — what must be true for a strict critic to accept the goal as actually achieved. Include real verification (evidence/sources/files) where the goal needs it.",
+        "Also write 1-5 concrete, testable success criteria in `criteria` — what must be true for a strict critic to accept the goal as actually achieved. Include real verification (evidence/sources/files) where the goal needs it. When code or a script is requested, include a criterion that it actually runs (checked with the run tool) and produces the promised output; when a list or fact is requested, include that the reply itself contains it.",
         "Return the task graph as JSON: {\"summary\":\"...\",\"criteria\":[\"...\"],\"tasks\":[{\"id\":\"t1\",\"title\":\"...\",\"agent\":\"...\",\"brief\":\"...\"}]}.",
       ].join("\n"),
       meta: { goal: goal.text, folder: !!folder },
@@ -1946,6 +2187,7 @@ export class Simulation {
     this.setAgent("cpu", { state: "busy", task: `attempt ${attempt} critique` });
     const written = folder?.files() ?? [];
     const passScore = config.think.passScore;
+    const runs = this.goal?.think?.runs ?? [];
 
     const res = await this.call({
       agent: "cpu",
@@ -1963,19 +2205,34 @@ export class Simulation {
         ...(folder
           ? [
               "ACTIVE BUILD FOLDER",
-              "FILES WRITTEN INTO THE FOLDER",
+              "FILES WRITTEN INTO THE FOLDER THIS RUN",
               written.length > 0 ? written.join(", ") : "(none yet)",
-              "Use this list as the record of actual writes. Describe what changed and how to open or run it. Do not claim files were written or tested if they were not.",
+              "FILES ON DISK (snapshot taken before this run)",
+              short(this.blackboard.get("chat:folder") ?? "(unavailable)", 1000),
+              "Use these lists as the record of what exists. Describe what changed and how to open or run it. Do not claim files were written or tested if they were not.",
               "",
             ]
           : []),
+        "COMMANDS ACTUALLY RUN FOR THIS GOAL (TEST BENCH EVIDENCE)",
+        runs.length > 0
+          ? runs
+              .slice(-8)
+              .map(
+                (run) =>
+                  `${run.command} → exit ${run.exitCode ?? "none"}${run.ok ? "" : " (FAILED)"}${run.timedOut ? " (timed out)" : ""}${
+                    run.output ? `: ${short(run.output, 260)}` : ""
+                  }`,
+              )
+              .join("\n")
+          : "(no command was run — if a criterion needs execution output, fail it and say the run tool was not used)",
+        "",
         "RECENT WORK NOTES",
         notes.slice(-6).join("\n").slice(0, 1800) || "(no notes yet)",
         "",
         "BLACKBOARD",
         this.blackboard.digest(2400),
         "",
-        `Act as a strict but fair critic. Score how completely the work satisfies the goal and criteria (0-100). Only pass at ${passScore}+ with real evidence; if something important is missing, unverified or shallow, fail it and say exactly what to do next.`,
+        `Act as a strict but fair critic. Score how completely the work satisfies the goal and criteria (0-100). Only pass at ${passScore}+ with real evidence: a criterion that requires running or checking something is met only when COMMANDS ACTUALLY RUN shows a successful run, and a criterion that asks for a list or answer is met only when that answer is present in the work or research notes. Never pass on claims alone. If the missing thing cannot be obtained with the tools available, name it plainly as a blocker instead of asking for it again. When passing, write the operator's final answer in result: lead with the actual answer (the list, the facts, the outcome), then how to open or run it.`,
         'Return JSON: {"pass":true|false,"score":0-100,"result":"clean final answer for the operator when passing, otherwise empty","gaps":["concrete missing thing"],"next":[{"agent":"chip id","title":"short","brief":"refined unit brief"}]}',
       ].join("\n"),
       meta: {
@@ -2051,7 +2308,7 @@ export class Simulation {
 
   private async call(opts: {
     agent: string;
-    purpose: "bios" | "plan" | "critic" | "research";
+    purpose: "bios" | "plan" | "critic" | "research" | "brief";
     system: string;
     user: string;
     meta: Record<string, any>;
@@ -2071,6 +2328,497 @@ export class Simulation {
       ],
       meta: opts.meta,
     });
+  }
+
+  /* ------------------------- autonomy + self ------------------------- */
+
+  permissionsView(): PermissionView[] {
+    return this.permissions.view();
+  }
+
+  async setPermissions(
+    scope: string,
+    patch: Partial<Pick<PermissionView, "exec" | "install" | "network" | "scripts">>,
+  ): Promise<PermissionView[]> {
+    this.lastActivityAt = Date.now();
+    return this.permissions.setGrant(scope, patch);
+  }
+
+  async resolveCapability(
+    id: string,
+    decision: "allow" | "deny",
+    scope: "once" | "project" = "once",
+    answer?: string,
+  ): Promise<{ ok: boolean; reason?: string }> {
+    this.lastActivityAt = Date.now();
+    const result = await this.permissions.resolveRequest(id, decision, scope, answer);
+    if (result.ok) {
+      this.log(
+        "info",
+        `operator ${decision === "allow" ? "approved" : "denied"} capability request${scope === "project" ? " for this project" : ""}`,
+      );
+    }
+    return result;
+  }
+
+  /**
+   * Refine a raw prompt into an editable Brief (goal, deliverable, constraints,
+   * acceptance tests, non-goals) without running the board loop.
+   */
+  async refinePrompt(
+    raw: string,
+    rawFolder?: string,
+  ): Promise<{ ok: boolean; brief?: string; policy?: string; questions?: string[]; reason?: string }> {
+    const text = raw.trim();
+    if (!text) return { ok: false, reason: "empty message" };
+    if (!this.booted) return { ok: false, reason: "board is still booting" };
+    if (this.busy) return { ok: false, reason: "bus busy — wait for the current run" };
+    let folderPath: string | undefined;
+    if (rawFolder && rawFolder.trim()) {
+      const known = this.folderStore
+        .list()
+        .find((entry) => folderKey(entry.path) === folderKey(rawFolder));
+      folderPath = known?.path ?? rawFolder.trim();
+    }
+    // Deterministic policy precheck, independent of the model.
+    const policy = /\b(leak(ed)?|stolen|shared|free)\b.{0,40}\b(api )?keys?\b|\bapi keys?\b.{0,30}\b(without|no) (login|signup|account)\b|\bscrape\b.{0,20}\bkeys?\b/i.test(
+      text,
+    )
+      ? "CadoBoard only collects keyless or free-tier public APIs (and official free models). It never collects leaked/shared keys or automates signups; any key you choose to use is added to .env by you."
+      : "";
+    this.lastActivityAt = Date.now();
+    try {
+      const res = await this.call({
+        agent: "cpu",
+        purpose: "brief",
+        system:
+          "You rewrite an operator request into a tight, testable brief. Do not execute anything. Reply with JSON only.",
+        user: [
+          "RAW REQUEST",
+          text,
+          "",
+          ...(folderPath ? ["PROJECT FOLDER", folderPath, ""] : []),
+          "Rewrite it as: Goal (one line), Deliverable (what must exist or be answered), Constraints, Acceptance tests (how the board can verify it), Non-goals. Keep the operator's intent; do not add features they did not ask for. Flag anything that cannot be verified or is not allowed.",
+          ...(policy ? [`POLICY NOTE TO INCLUDE: ${policy}`] : []),
+          'Return JSON: {"brief":"multi-line plain text","questions":["optional clarifying question"],"policy":"optional policy note"}',
+        ].join("\n"),
+        meta: { text, folder: !!folderPath, raw },
+        maxTokens: 420,
+      });
+      const parsed = parseJson<{ brief?: string; questions?: unknown; policy?: unknown }>(res.text);
+      const briefText = String(parsed?.brief ?? "").trim() || text;
+      const questions = Array.isArray(parsed?.questions)
+        ? parsed!.questions.map((entry) => String(entry)).filter(Boolean).slice(0, 3)
+        : [];
+      const policyNote = (policy || String(parsed?.policy ?? "").trim()).slice(0, 600);
+      return {
+        ok: true,
+        brief: briefText.slice(0, 2000),
+        ...(policyNote ? { policy: policyNote } : {}),
+        questions,
+      };
+    } catch (error) {
+      return { ok: false, reason: (error as Error).message };
+    }
+  }
+
+  /* ------------------------- autonomy: bench, grants ------------------------- */
+
+  /** Direct bench call for the loopback-only /api/bench/run verification endpoint. */
+  async benchRunDirect(input: {
+    cmd: string;
+    args?: string[];
+    folder?: string;
+    cwd?: string;
+    timeoutMs?: number;
+    net?: boolean;
+  }): Promise<{
+    ok: boolean;
+    blocked?: string;
+    exitCode: number | null;
+    stdout: string;
+    stderr: string;
+    ms: number;
+    command: string;
+    cwd: string;
+    timedOut?: boolean;
+  }> {
+    const raw = String(input.folder ?? "").trim();
+    if (!raw) {
+      return {
+        ok: false,
+        blocked: "folder is required",
+        exitCode: null,
+        stdout: "",
+        stderr: "",
+        ms: 0,
+        command: String(input.cmd ?? ""),
+        cwd: "",
+      };
+    }
+    const { resolve } = await import("node:path");
+    const { existsSync } = await import("node:fs");
+    const root = resolve(raw);
+    if (!existsSync(root)) {
+      return {
+        ok: false,
+        blocked: "folder does not exist",
+        exitCode: null,
+        stdout: "",
+        stderr: "",
+        ms: 0,
+        command: String(input.cmd ?? ""),
+        cwd: root,
+      };
+    }
+    const grants = this.permissions.grantFor(root);
+    const result = await runCommand(
+      {
+        cmd: String(input.cmd ?? ""),
+        args: Array.isArray(input.args) ? input.args.map(String) : [],
+        ...(input.cwd ? { cwd: String(input.cwd) } : {}),
+        ...(Number(input.timeoutMs) > 0 ? { timeoutMs: Number(input.timeoutMs) } : {}),
+        ...(input.net ? { net: true } : {}),
+        agent: "operator",
+      },
+      root,
+      grants,
+    );
+    await this.permissions.audit({
+      action: result.blocked ? "bench.blocked" : "bench.run",
+      agent: "operator",
+      command: result.command,
+      cwd: result.cwd,
+      exitCode: result.exitCode,
+      ms: result.ms,
+      ok: result.ok,
+      ...(result.blocked ? { note: result.blocked } : {}),
+    });
+   this.lastActivityAt = Date.now();
+    return {
+      ok: result.ok,
+      ...(result.blocked ? { blocked: result.blocked } : {}),
+      exitCode: result.exitCode,
+      stdout: result.stdout,
+      stderr: result.stderr,
+      ms: result.ms,
+      command: result.command,
+      cwd: result.cwd,
+      ...(result.timedOut ? { timedOut: true } : {}),
+    };
+  }
+
+  /* ------------------------- self-improvement ------------------------- */
+
+  private selfDayKey(): string {
+    return new Date().toISOString().slice(0, 10);
+  }
+
+  private rollSelfCounters(): void {
+    const key = this.selfDayKey();
+    if (this.selfRunsKey !== key) {
+      this.selfRunsKey = key;
+      this.selfRunsDay = 0;
+    }
+    if (this.selfTokensKey !== key) {
+      this.selfTokensKey = key;
+      this.selfTokensToday = 0;
+    }
+  }
+
+  selfView(): SelfView {
+    this.rollSelfCounters();
+    return {
+      enabled: configExtra.self.enabled,
+      auto: configExtra.self.auto,
+      apply: configExtra.self.apply,
+      running: this.selfRunning,
+      ...(this.selfLastAuditAt ? { lastAuditAt: this.selfLastAuditAt } : {}),
+      ...(this.selfLastRunAt ? { lastRunAt: this.selfLastRunAt } : {}),
+      idleMinutes: configExtra.self.idleMinutes,
+      runsToday: this.selfRunsDay,
+      maxRunsDay: configExtra.self.maxRunsDay,
+      tokensToday: this.selfTokensToday,
+      maxTokensDay: configExtra.self.maxTokensDay,
+      backlog: this.backlog.list(),
+      health: { ...this.selfHealth },
+    };
+  }
+
+  private emitSelf(): void {
+    this.emitEvent({ type: "self", self: this.selfView() });
+  }
+
+  async selfAudit(): Promise<SelfView> {
+    const result = await auditRepo(config.root);
+    this.selfHealth = { ...this.selfHealth, ...result.health };
+    this.selfLastAuditAt = Date.now();
+    await this.backlog.mergeAudit(result.found);
+    this.lastActivityAt = Date.now();
+    this.log("info", `self-audit: ${result.found.length} finding(s), ${result.health.files ?? 0} files scanned`);
+    this.emitSelf();
+    return this.selfView();
+  }
+
+  async addBacklogItem(input: {
+    title: string;
+    detail?: string;
+    kind?: string;
+    priority?: number;
+  }): Promise<{ ok: boolean; item?: BacklogItem; reason?: string }> {
+    const title = String(input.title ?? "").trim();
+    if (!title) return { ok: false, reason: "title is required" };
+    const kinds = ["bug", "test", "docs", "perf", "feature", "security", "chore"];
+    const item = await this.backlog.upsert({
+      title: title.slice(0, 160),
+      detail: String(input.detail ?? "").trim().slice(0, 1200),
+      kind: (kinds.includes(String(input.kind)) ? input.kind : "feature") as BacklogItem["kind"],
+      priority: Math.max(1, Math.min(5, Number(input.priority) || 3)),
+      source: "operator",
+    });
+    this.lastActivityAt = Date.now();
+    this.emitSelf();
+    return { ok: true, item };
+  }
+
+  async removeBacklogItem(id: string): Promise<{ ok: boolean; reason?: string }> {
+    const removed = await this.backlog.remove(id);
+    if (!removed) return { ok: false, reason: "no such backlog item" };
+    this.emitSelf();
+    return { ok: true };
+  }
+
+  /**
+   * Start one self-improvement run in the background. It works in an isolated
+   * git worktree (never the live checkout), verifies with typecheck/build and
+   * parks the branch for operator review.
+   */
+  async runSelfItem(id?: string): Promise<{ ok: boolean; reason?: string; item?: BacklogItem }> {
+    if (!configExtra.self.enabled) {
+      return { ok: false, reason: "self-improvement is disabled (SELF_ENABLED=0)" };
+    }
+    if (config.dry) {
+      return { ok: false, reason: "self-improvement needs a live model — the board is in dry mode" };
+    }
+    if (this.selfRunning) return { ok: false, reason: "a self-improvement run is already in progress" };
+    if (this.busy) return { ok: false, reason: "bus busy — wait for the current run" };
+    if (!this.booted) return { ok: false, reason: "board is still booting" };
+    this.rollSelfCounters();
+    const items = this.backlog.list();
+    if (items.some((item) => item.status === "review")) {
+      return { ok: false, reason: "an earlier change is waiting for review — apply or discard it first" };
+    }
+    const target = id ? items.find((item) => item.id === id) : items.find((item) => item.status === "open");
+    if (!target) {
+      return {
+        ok: false,
+        reason: id ? "no such backlog item" : "no open backlog item — run an audit or add one first",
+      };
+    }
+    if (this.selfRunsDay >= configExtra.self.maxRunsDay) {
+      return { ok: false, reason: `daily self-run cap reached (${configExtra.self.maxRunsDay})` };
+    }
+    if (this.selfTokensToday >= configExtra.self.maxTokensDay) {
+      return { ok: false, reason: "daily self-run token budget spent" };
+    }
+
+    this.selfRunning = true;
+    this.selfRunsDay += 1;
+    await this.backlog.update(target.id, { status: "running" });
+    this.log("info", `self-improvement started: ${short(target.title, 70)}`);
+    this.emitSelf();
+    void this.executeSelfItem(target).finally(() => {
+      this.selfRunning = false;
+      this.lastActivityAt = Date.now();
+      this.emitSelf();
+    });
+    return { ok: true, item: { ...target, status: "running" } };
+  }
+
+  private async executeSelfItem(target: BacklogItem): Promise<void> {
+    const before = this.totalAgentTokens();
+    let worktree: Worktree | undefined;
+    try {
+      const created = await createWorktree(config.root, target.title);
+      if ("error" in created) throw new Error(`could not create a worktree: ${created.error}`);
+      worktree = created;
+      const prompt = [
+        "SELF-IMPROVEMENT TASK — you are working on the CadoBoard repository itself, in an isolated git worktree.",
+        `BACKLOG ITEM: ${target.title}`,
+        target.detail || "No extra detail was recorded.",
+        "",
+        "Rules:",
+        "- This is a disposable worktree of the repo. Never touch .env, secrets, workspace/*.json or node_modules.",
+        "- Read the relevant files before editing. Keep the change focused and consistent with the existing code and style.",
+        "- Verify with the run tool: `npm run typecheck` and `npm run build` from the worktree root. Fix failures until both pass; if you cannot, report honestly what failed.",
+        "- Do not push, do not merge, do not install global packages. The operator will review the diff and decide.",
+        "Reply with a short report: what changed, why, which checks passed or failed, and anything left undone.",
+      ].join("\n");
+
+      const goal: GoalView = {
+        id: uid("goal"),
+        text: prompt,
+        status: "planning",
+        round: 0,
+        startedAt: Date.now(),
+        think: {
+          mode: "think",
+          attempts: 0,
+          maxAttempts: config.think.maxAttempts,
+          score: 0,
+          criteria: [],
+          steps: [],
+        },
+      };
+      const scoped = new ScopedFolder(worktree.path);
+      const previousGoal = this.goal;
+      this.goal = goal;
+      this.activeFolder = worktree.path;
+      this.runCommands = 0;
+      this.setBusy(true);
+      this.emitGoal(goal);
+      let report = "";
+      try {
+        await this.execute(goal, undefined, scoped).catch((error) => this.fail(goal, error));
+        report =
+          goal.status === "done"
+            ? goal.result ?? ""
+            : [
+                `UNVERIFIED (critic ${goal.think?.score ?? 0}/100)`,
+                goal.think?.stopReason ?? goal.error ?? "",
+                goal.result ?? "",
+              ]
+                .filter(Boolean)
+                .join("\n");
+      } finally {
+        this.setBusy(false);
+        this.activeFolder = undefined;
+        this.goal = previousGoal;
+      }
+      const diff = await worktreeDiff(worktree);
+      const verified = goal.status === "done";
+      await this.backlog.update(target.id, {
+        status: verified ? "review" : "open",
+        branch: worktree.branch,
+        worktree: worktree.path,
+        report: report.slice(0, 4000),
+        diffStat: (diff.stat || "(no file changes)").slice(0, 4000),
+        ...(verified ? {} : { worktree: worktree.path }),
+      });
+      this.selfHealth.typecheck = verified ? "pass" : "unknown";
+      this.log(
+        verified ? "info" : "warn",
+        `self-improvement "${short(target.title, 60)}" ${verified ? "ready for review" : "not verified"} on ${worktree.branch}`,
+      );
+    } catch (error) {
+      await this.backlog.update(target.id, {
+        status: "open",
+        ...(worktree ? { branch: worktree.branch, worktree: worktree.path } : {}),
+        report: `self-run failed: ${(error as Error).message}`,
+      });
+      this.log("error", `self-improvement failed: ${(error as Error).message}`);
+    } finally {
+      this.selfTokensToday += Math.max(0, this.totalAgentTokens() - before);
+      this.selfLastRunAt = Date.now();
+      this.lastActivityAt = Date.now();
+      this.emitSelf();
+    }
+  }
+
+  /** Operator-approved apply: merge the reviewed branch into the live checkout. */
+  async applySelfItem(id: string): Promise<{ ok: boolean; reason?: string; report?: string }> {
+    if (this.busy || this.selfRunning) return { ok: false, reason: "a run is in progress — wait for it" };
+    const item = this.backlog.list().find((entry) => entry.id === id);
+    if (!item?.branch) return { ok: false, reason: "this item has no branch to apply" };
+    if (item.status !== "review") return { ok: false, reason: "item is not awaiting review" };
+    const dirty = await runCommand(
+      { cmd: "git", args: ["status", "--porcelain"] },
+      config.root,
+      { install: false, network: false, scripts: false },
+    );
+    if (dirty.blocked || dirty.exitCode !== 0) return { ok: false, reason: "git status failed" };
+    if (dirty.stdout.trim()) {
+      return {
+        ok: false,
+        reason: "the live checkout has uncommitted changes — commit or stash them first, then apply",
+      };
+    }
+    const merge = await runCommand(
+      {
+        cmd: "git",
+        args: ["merge", "--no-ff", "-m", `Merge self-improvement: ${item.title}`, item.branch],
+      },
+      config.root,
+      { install: false, network: false, scripts: false },
+    );
+    await this.permissions.audit({
+      action: "self.apply",
+      agent: "operator",
+      command: `git merge --no-ff ${item.branch}`,
+      cwd: config.root,
+      exitCode: merge.exitCode,
+      ms: merge.ms,
+      ok: merge.exitCode === 0,
+      ...(merge.exitCode === 0 ? {} : { note: short(merge.stderr || merge.stdout, 220) }),
+    });
+    if (merge.exitCode !== 0) {
+      return { ok: false, reason: `merge failed: ${short(merge.stderr || merge.stdout || "unknown", 240)}` };
+    }
+    if (item.worktree) {
+      await removeWorktree(config.root, { path: item.worktree, branch: item.branch }, false);
+    }
+    const report = `${item.report ?? ""}\n\nApplied to the live checkout. Restart the app (npm run dev / npm start) to load the change.`.trim();
+    await this.backlog.update(id, { status: "done", report: report.slice(0, 4000) });
+    this.lastActivityAt = Date.now();
+    this.log("info", `applied self-improvement: ${short(item.title, 70)} — restart the app to load it`);
+    this.emitSelf();
+    return { ok: true, report };
+  }
+
+  /** Throw away a reviewed branch/worktree. */
+  async discardSelfItem(id: string): Promise<{ ok: boolean; reason?: string }> {
+    if (this.busy || this.selfRunning) return { ok: false, reason: "a run is in progress — wait for it" };
+    const item = this.backlog.list().find((entry) => entry.id === id);
+    if (!item) return { ok: false, reason: "no such backlog item" };
+    if (item.branch && item.worktree) {
+      await removeWorktree(config.root, { path: item.worktree, branch: item.branch }, true);
+    }
+    await this.backlog.update(id, { status: "dismissed" });
+    this.lastActivityAt = Date.now();
+    this.emitSelf();
+    this.log("info", `discarded self-improvement branch ${item.branch ?? "(none)"}`);
+    return { ok: true };
+  }
+
+  private startSelfLoop(): void {
+    if (this.selfTimer) return;
+    this.selfTimer = setInterval(() => {
+      void this.maybeSelfRun().catch(() => undefined);
+    }, 60_000);
+    this.selfTimer.unref?.();
+  }
+
+  private async maybeSelfRun(): Promise<void> {
+    if (!configExtra.self.enabled || !configExtra.self.auto) return;
+    if (config.dry || this.selfRunning || this.busy || !this.booted) return;
+    if (Date.now() - this.lastActivityAt < configExtra.self.idleMinutes * 60_000) return;
+    this.rollSelfCounters();
+    if (this.selfRunsDay >= configExtra.self.maxRunsDay) return;
+    if (this.selfTokensToday >= configExtra.self.maxTokensDay) return;
+    const items = this.backlog.list();
+    if (items.some((item) => item.status === "review" || item.status === "running")) return;
+    const open = items.find((item) => item.status === "open");
+    if (!open) {
+      if (!this.selfLastAuditAt || Date.now() - this.selfLastAuditAt > 6 * 3_600_000) {
+        await this.selfAudit().catch(() => undefined);
+      }
+      return;
+    }
+    if (configExtra.self.apply) {
+      // Reserved: auto-apply is intentionally not wired to merge without review.
+      this.log("info", `self-improvement: SELF_APPLY is on but changes still wait for review`);
+    }
+    await this.runSelfItem(open.id).catch(() => undefined);
   }
 
   /* --------------------------- dispatch --------------------------- */
@@ -2344,12 +3092,196 @@ export class Simulation {
     }
   }
 
+  /**
+   * The TEST BENCH behind the `run` tool: permission checks (asking the
+   * operator when the grant is missing), argv-only execution, audit trail and
+   * command evidence pinned for the critic and the reply.
+   */
+  private async benchRun(
+    agentId: string,
+    folder: ScopedFolder,
+    input: { cmd: string; args?: string[]; timeoutMs?: number; net?: boolean; cwd?: string },
+  ): Promise<string> {
+    if (this.runCommands >= configExtra.bench.maxCommands) {
+      return `rejected: this run already used its ${configExtra.bench.maxCommands} commands — report what you have`;
+    }
+    const args = input.args ?? [];
+    const base =
+      input.cmd
+        .replace(/\\/g, "/")
+        .split("/")
+        .pop()
+        ?.toLowerCase()
+        .replace(/\.exe$/, "") ?? "";
+    const sub = (args[0] ?? "").toLowerCase();
+    const wantsInstall = base === "npm" && ["install", "i", "ci", "add"].includes(sub);
+    const wantsNet = input.net === true || wantsInstall;
+    let grants = this.permissions.grantFor(folder.root);
+    const ask = async (kind: "install" | "network", need: string) => {
+      const outcome = await this.permissions.request({
+        kind,
+        need,
+        reason: `A chip wants to run: ${input.cmd} ${args.join(" ")}`.trim().slice(0, 300),
+        detail: `${input.cmd} ${args.join(" ")}`.trim().slice(0, 300),
+        folder: folder.root,
+        ...(this.activeConversationId ? { conversationId: this.activeConversationId } : {}),
+      });
+      return outcome.decision;
+    };
+
+    if (wantsInstall && !grants.install) {
+      const decision = await ask("install", "package installation (npm install) in this project");
+      if (decision !== "approved") {
+        return `the operator ${decision} package installation — report that dependencies could not be installed`;
+      }
+      grants = { ...grants, install: true };
+    }
+    if (wantsNet && !grants.network) {
+      const decision = await ask(
+        "network",
+        `network access for ${input.cmd} ${args.join(" ")}`.trim().slice(0, 120),
+      );
+      if (decision !== "approved") {
+        return `the operator ${decision} network access — report that the command could not run online`;
+      }
+      grants = { ...grants, network: true };
+    }
+
+    this.runCommands += 1;
+    const result = await runCommand(
+      {
+        cmd: input.cmd,
+        args,
+        ...(input.cwd ? { cwd: input.cwd } : {}),
+        ...(Number.isFinite(input.timeoutMs) && (input.timeoutMs as number) > 0
+          ? { timeoutMs: input.timeoutMs }
+          : {}),
+        ...(input.net ? { net: true } : {}),
+        agent: agentId,
+      },
+      folder.root,
+      grants,
+    );
+
+    await this.permissions.audit({
+      action: result.blocked ? "bench.blocked" : "bench.run",
+      agent: agentId,
+      command: result.command,
+      cwd: result.cwd,
+      exitCode: result.exitCode,
+      ms: result.ms,
+      ok: result.ok,
+      ...(result.blocked ? { note: result.blocked } : {}),
+    });
+
+    if (result.blocked) {
+      this.log("warn", `${agentId} run refused: ${short(result.blocked, 120)}`, agentId);
+      return `rejected: ${result.blocked}`;
+    }
+
+    const think = this.goal?.think;
+    if (think) {
+      const runs = (think.runs ??= []);
+      runs.push(result.evidence);
+      if (runs.length > 20) runs.splice(0, runs.length - 20);
+      this.emitGoal(this.goal!);
+    }
+    this.blackboard.set(
+      `run:${this.runCommands}`,
+      `${result.command} → exit ${result.exitCode ?? "none"}\n${result.stdout.slice(0, 1200)}${
+        result.stderr ? `\n[stderr] ${result.stderr.slice(0, 800)}` : ""
+      }`,
+      agentId,
+    );
+    this.log(
+      result.ok ? "info" : "warn",
+      `${agentId} ran ${short(result.command, 86)} → exit ${result.exitCode ?? "none"}`,
+      agentId,
+    );
+    const body = [result.stdout.trim(), result.stderr.trim()].filter(Boolean).join("\n[stderr]\n");
+    return `exit ${result.exitCode ?? "none"}${result.timedOut ? " (timed out)" : ""} in ${result.ms}ms\n${short(
+      body || "(no output)",
+      4000,
+    )}`;
+  }
+
+  /** Append a trace step for a pause that needs the operator (need/blocked). */
+  private pushNeedStep(phase: "need" | "blocked", title: string, detail?: string): void {
+    const think = this.goal?.think;
+    if (!think) return;
+    think.steps.push({
+      n: think.steps.length + 1,
+      phase,
+      title,
+      ...(detail ? { detail: short(detail, 420) } : {}),
+      at: Date.now(),
+    });
+    if (think.steps.length > 80) think.steps.splice(0, think.steps.length - 80);
+    this.emitGoal(this.goal!);
+  }
+
   private toolContext(agentId: string, depth = 0, folder?: ScopedFolder): ToolContext {
     return {
       agentId,
       blackboard: this.blackboard,
       log: (level, text) => this.log(level, text, agentId),
       ...(folder ? { folder } : {}),
+
+      ...(folder
+        ? {
+            run: async (input) => this.benchRun(agentId, folder, input),
+          }
+        : {}),
+
+      requestCapability: async (input) => {
+        this.pushNeedStep("need", `Waiting for operator: ${short(input.need, 140)}`, input.reason);
+        const result = await this.permissions.request({
+          kind: input.kind,
+          need: input.need,
+          reason: input.reason,
+          ...(input.detail ? { detail: input.detail } : {}),
+          ...(this.activeFolder ? { folder: this.activeFolder } : {}),
+          ...(this.activeConversationId ? { conversationId: this.activeConversationId } : {}),
+        });
+        const think = this.goal?.think;
+        if (result.decision === "approved") {
+          this.log("info", `${agentId} asked for ${input.need} — operator approved`, agentId);
+          return result.answer
+            ? `approved — operator answered: ${result.answer}`
+            : "approved — continue";
+        }
+        if (result.decision === "denied") {
+          this.log("warn", `${agentId} asked for ${input.need} — operator denied`, agentId);
+          return "denied by the operator — stop and report what you could not do without it";
+        }
+        if (think) {
+          think.stopReason = `a capability request went unanswered: ${input.need}`;
+          this.pushNeedStep("blocked", `No answer for: ${short(input.need, 120)}`, think.stopReason);
+          this.emitGoal(this.goal!);
+        }
+        return "no answer arrived before the request expired — report the blocker instead of retrying";
+      },
+
+      askUser: async (input) => {
+        this.pushNeedStep("need", `Asking operator: ${short(input.question, 140)}`, input.question);
+        const result = await this.permissions.request({
+          kind: "input",
+          need: short(input.question, 120),
+          reason: input.question,
+          ...(input.options?.length ? { detail: `Suggestions: ${input.options.join(" / ")}` } : {}),
+          ...(this.activeFolder ? { folder: this.activeFolder } : {}),
+          ...(this.activeConversationId ? { conversationId: this.activeConversationId } : {}),
+        });
+        if (result.decision === "approved") {
+          return result.answer
+            ? `operator answered: ${result.answer}`
+            : "operator approved — continue with your best judgement and say what you chose";
+        }
+        if (result.decision === "denied") {
+          return "operator declined to answer — proceed with the safest default and say so";
+        }
+        return "no answer arrived before the request expired — report what you could not determine";
+      },
 
       askAgent: async (target, question) => {
         if (depth > 0) return "rejected: peer questions cannot be nested";

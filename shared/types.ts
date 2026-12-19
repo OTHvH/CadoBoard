@@ -105,10 +105,13 @@ export type ThinkPhase =
   | "research"
   | "plan"
   | "act"
+  | "verify"
   | "critique"
   | "refine"
   | "retry"
+  | "need"
   | "done"
+  | "blocked"
   | "stop";
 
 export interface ThinkStep {
@@ -134,7 +137,28 @@ export interface ThinkView {
   criteria: string[];
   /** Latest critic gaps / refinement instruction, when not passed. */
   critique?: string;
+  /** True only when the critic passed and real evidence backed the pass. */
+  verified?: boolean;
+  /** Why the loop stopped early (stalled, budget, capability gap, blocked). */
+  stopReason?: string;
+  /** Tokens spent by this run and the cap that applied. */
+  budget?: { tokens: number; limit: number };
+  /** What the board actually executed (commands + exit codes). */
+  runs?: RunEvidence[];
   steps: ThinkStep[];
+}
+
+/** One command the board actually ran, kept as evidence for the critic and reply. */
+export interface RunEvidence {
+  command: string;
+  cwd: string;
+  exitCode: number | null;
+  ms: number;
+  ok: boolean;
+  timedOut?: boolean;
+  /** First lines of stdout/stderr, already truncated. */
+  output: string;
+  at: number;
 }
 
 /* --------------------------- main + worker PCs --------------------------- */
@@ -214,6 +238,9 @@ export interface OffersView {
 
 export type ChatRole = "user" | "assistant";
 
+/** Assistant reply outcome. "done" is reserved for verified work. */
+export type ChatStatus = "done" | "unverified" | "failed" | "blocked" | "error";
+
 export interface ChatMessage {
   id: string;
   role: ChatRole;
@@ -221,8 +248,8 @@ export interface ChatMessage {
   at: number;
   /** Goal that produced an assistant reply. */
   goalId?: string;
-  /** Assistant replies only: whether the board run completed or failed. */
-  status?: "done" | "error";
+  /** Assistant replies only: whether the board verified the work or not. */
+  status?: ChatStatus;
   elapsedMs?: number;
   tokens?: number;
   cycles?: number;
@@ -360,7 +387,15 @@ export interface BootLine {
   text: string;
 }
 
-export type GoalStatus = "idle" | "planning" | "running" | "done" | "error";
+export type GoalStatus =
+  | "idle"
+  | "planning"
+  | "running"
+  | "done"
+  | "unverified"
+  | "failed"
+  | "blocked"
+  | "error";
 
 export interface GoalView {
   id: string;
@@ -379,6 +414,104 @@ export interface CacheEntry {
   value: string;
   by: string;
   at: number;
+}
+
+/* --------------------- autonomy: capabilities & bench --------------------- */
+
+export type CapabilityKind = "exec" | "install" | "network" | "input" | "env" | "write";
+
+/**
+ * A run that needs something it does not have yet pauses and asks. The card is
+ * shown in Board Chat; approving records a scoped grant, denying is remembered.
+ */
+export interface CapabilityRequest {
+  id: string;
+  kind: CapabilityKind;
+  /** Short label, e.g. "network access for collector/index.js". */
+  need: string;
+  reason: string;
+  /** Project folder the request belongs to, when any. */
+  folder?: string;
+  /** Command or env var involved. Never a secret value. */
+  detail?: string;
+  /** Operator's typed answer, only while the request is being resolved. */
+  answer?: string;
+  createdAt: number;
+  conversationId?: string;
+  status: "pending" | "approved" | "denied" | "expired";
+}
+
+/** Persisted per-scope grants (workspace/permissions.json, gitignored). */
+export interface PermissionView {
+  /** "global" or "project:<path>". */
+  scope: string;
+  exec: boolean;
+  install: boolean;
+  network: boolean;
+  scripts: boolean;
+  updatedAt: number;
+}
+
+/** Append-only record of every command the board ran (workspace/audit.jsonl). */
+export interface AuditEntry {
+  at: number;
+  action: string;
+  agent: string;
+  command?: string;
+  cwd?: string;
+  exitCode?: number | null;
+  ms?: number;
+  ok: boolean;
+  note?: string;
+}
+
+/* --------------------------- self-improvement --------------------------- */
+
+export type BacklogKind = "bug" | "test" | "docs" | "perf" | "feature" | "security" | "chore";
+export type BacklogStatus = "open" | "running" | "review" | "done" | "dismissed";
+
+export interface BacklogItem {
+  id: string;
+  title: string;
+  detail: string;
+  kind: BacklogKind;
+  /** 1 high … 5 low. */
+  priority: number;
+  status: BacklogStatus;
+  source: "audit" | "operator" | "runtime";
+  createdAt: number;
+  updatedAt: number;
+  branch?: string;
+  worktree?: string;
+  report?: string;
+  diffStat?: string;
+}
+
+export interface SelfHealth {
+  gitBranch?: string;
+  gitDirty?: boolean;
+  lastCommit?: string;
+  node?: string;
+  files?: number;
+  todos?: number;
+  distAgeMs?: number;
+  typecheck?: "pass" | "fail" | "unknown";
+}
+
+export interface SelfView {
+  enabled: boolean;
+  auto: boolean;
+  apply: boolean;
+  running: boolean;
+  lastAuditAt?: number;
+  lastRunAt?: number;
+  idleMinutes: number;
+  runsToday: number;
+  maxRunsDay: number;
+  tokensToday: number;
+  maxTokensDay: number;
+  backlog: BacklogItem[];
+  health: SelfHealth;
 }
 
 export interface Snapshot {
@@ -408,6 +541,14 @@ export interface Snapshot {
   pcs: PcView[];
   /** Legitimate free-access offers (catalog + public research). */
   offers: OffersView;
+  /** Pending capability request, when a run is paused waiting for the operator. */
+  capability: CapabilityRequest | null;
+  /** Persisted per-scope autonomy grants. */
+  permissions: PermissionView[];
+  /** Recent commands the board ran (audit trail). */
+  audit: AuditEntry[];
+  /** Self-improvement daemon state, backlog and cheap health facts. */
+  self: SelfView;
   goal: GoalView | null;
   cache: CacheEntry[];
   logs: LogEntry[];
@@ -441,6 +582,10 @@ export type ServerEvent =
   | { type: "boot"; line: BootLine }
   | { type: "pcs"; pcs: PcView[] }
   | { type: "offers"; offers: OffersView }
+  | { type: "capability"; request: CapabilityRequest | null }
+  | { type: "permissions"; permissions: PermissionView[] }
+  | { type: "audit"; audit: AuditEntry[] }
+  | { type: "self"; self: SelfView }
   | { type: "hello-miss"; reason: string };
 
 export type ClientMessage =

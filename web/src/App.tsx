@@ -15,9 +15,10 @@ import { BoardPanel } from "./panels/BoardPanel";
 import { ConsolePanel } from "./panels/Console";
 import { AgentModal, GoalModal, PowerModal } from "./panels/DetailModals";
 import { Inspector, type AskEntry, type ModelControls } from "./panels/Inspector";
+import { SelfPanel } from "./panels/SelfPanel";
 
 type Tab = "inspector" | "system";
-type SystemView = "log" | "board";
+type SystemView = "log" | "board" | "self";
 type Route = "board" | "archive";
 type ModalState =
   | { type: "agent"; id: string }
@@ -83,7 +84,12 @@ export default function App() {
     }
     const prev = prevGoal.current;
     const wasActive = prev?.status === "planning" || prev?.status === "running";
-    const justFinished = goalSnapshot.status === "done" || goalSnapshot.status === "error";
+    const justFinished =
+      goalSnapshot.status === "done" ||
+      goalSnapshot.status === "unverified" ||
+      goalSnapshot.status === "blocked" ||
+      goalSnapshot.status === "failed" ||
+      goalSnapshot.status === "error";
     const fromChat =
       chatActive?.goalId === goalSnapshot.id || chatGoalIds.has(goalSnapshot.id);
     if (prev && prev.id === goalSnapshot.id && wasActive && justFinished && !fromChat) {
@@ -477,10 +483,22 @@ export default function App() {
                   >
                     BOARD
                   </button>
+                  <button
+                    type="button"
+                    className={systemView === "self" ? "seg-on" : ""}
+                    onClick={() => setSystemView("self")}
+                  >
+                    SELF
+                    {snap.self.backlog.filter((item) => item.status === "open" || item.status === "review").length > 0 && (
+                      <span className="badge">
+                        {snap.self.backlog.filter((item) => item.status === "open" || item.status === "review").length}
+                      </span>
+                    )}
+                  </button>
                 </div>
                 {systemView === "log" ? (
                   <ConsolePanel logs={snap.logs} />
-                ) : (
+                ) : systemView === "board" ? (
                   <BoardPanel
                     board={snap.board}
                     cache={snap.cache}
@@ -488,6 +506,13 @@ export default function App() {
                       void post("/api/revert", { snapshotId });
                     }}
                     onOpenArchive={openArchive}
+                  />
+                ) : (
+                  <SelfPanel
+                    self={snap.self}
+                    audit={snap.audit}
+                    permissions={snap.permissions}
+                    onNotice={(text) => setNotice(text)}
                   />
                 )}
               </div>

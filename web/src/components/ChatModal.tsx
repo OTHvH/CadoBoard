@@ -115,6 +115,11 @@ export function ChatModal({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [nowTs, setNowTs] = useState(() => Date.now());
   const [thinkOn, setThinkOn] = useState(true);
+  const [capAnswer, setCapAnswer] = useState("");
+  const [capBusy, setCapBusy] = useState(false);
+  const [capError, setCapError] = useState<string | null>(null);
+  const [refineBusy, setRefineBusy] = useState(false);
+  const [refineNote, setRefineNote] = useState<string | null>(null);
 
   const initialConversation = conversationId
     ? chats.find((entry) => entry.id === conversationId) ?? null
@@ -328,6 +333,68 @@ export function ChatModal({
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ conversationId, thinking: next }),
       }).catch(() => undefined);
+    }
+  };
+
+  const resolveCapability = async (decision: "allow" | "deny", scope: "once" | "project") => {
+    const cap = snap.capability;
+    if (!cap || capBusy) return;
+    setCapBusy(true);
+    setCapError(null);
+    try {
+      const response = await fetch("/api/capability", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          id: cap.id,
+          decision,
+          scope,
+          ...(capAnswer.trim() ? { answer: capAnswer.trim() } : {}),
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data.ok) {
+        setCapError(String(data.reason ?? "request could not be resolved"));
+      } else {
+        setCapAnswer("");
+      }
+    } catch {
+      setCapError("server unreachable");
+    } finally {
+      setCapBusy(false);
+    }
+  };
+
+  const refineDraft = async () => {
+    const text = draft.trim();
+    if (!text || refineBusy || locked) return;
+    setRefineBusy(true);
+    setRefineNote(null);
+    try {
+      const response = await fetch("/api/brief", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          text,
+          ...(selectedFolder ? { folder: selectedFolder } : {}),
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data.ok) {
+        setRefineNote(String(data.reason ?? "could not refine the prompt"));
+      } else {
+        if (typeof data.brief === "string" && data.brief.trim()) setDraft(data.brief.trim());
+        const notes: string[] = [];
+        if (Array.isArray(data.questions) && data.questions.length > 0) {
+          notes.push(`Questions to answer: ${data.questions.join(" · ")}`);
+        }
+        if (typeof data.policy === "string" && data.policy.trim()) notes.push(data.policy.trim());
+        setRefineNote(notes.length > 0 ? notes.join(" — ") : "Refined into a testable brief — edit it before sending.");
+      }
+    } catch {
+      setRefineNote("server unreachable");
+    } finally {
+      setRefineBusy(false);
     }
   };
 
@@ -707,7 +774,14 @@ export function ChatModal({
                 </div>
               ) : (
                 <div
-                  className={`chat-msg chat-msg-assistant ${message.status === "error" ? "chat-msg-error" : ""}`}
+                  className={`chat-msg chat-msg-assistant ${
+                    message.status === "error" ||
+                    message.status === "failed" ||
+                    message.status === "unverified" ||
+                    message.status === "blocked"
+                      ? `chat-msg-${message.status === "error" ? "error" : message.status}`
+                      : ""
+                  }`}
                   key={message.id}
                 >
                   <div className="chat-avatar">BOARD</div>
@@ -745,10 +819,16 @@ export function ChatModal({
                       />
                     )}
                     <div className="chat-msg-meta">
-                      <span
-                        className={`pill pill-goal-${message.status === "error" ? "error" : "done"}`}
-                      >
-                        {message.status === "error" ? "failed" : "answered"}
+                      <span className={`pill pill-goal-${message.status ?? "done"}`}>
+                        {message.status === "done"
+                          ? "verified"
+                          : message.status === "unverified"
+                            ? "unverified"
+                            : message.status === "blocked"
+                              ? "blocked"
+                              : message.status === "failed" || message.status === "error" || !message.status
+                                ? "failed"
+                                : "answered"}
                       </span>
                       {message.think && (
                         <span className={`chat-think-tag ${message.think.mode === "quick" ? "chat-think-tag-quick" : ""}`}>
@@ -840,6 +920,60 @@ export function ChatModal({
           </div>
 
           {error && <div className="goal-error chat-error">{error}</div>}
+          {snap.capability &&
+            (!snap.capability.conversationId || snap.capability.conversationId === conversationId) && (
+              <div className="cap-card" role="alert">
+                <div className="cap-card-head">
+                  <span className="eyebrow">
+                    NEEDS YOUR PERMISSION · {snap.capability.kind.toUpperCase()}
+                  </span>
+                  <b>{snap.capability.need}</b>
+                </div>
+                <p className="cap-card-reason">{snap.capability.reason}</p>
+                {snap.capability.detail && (
+                  <code className="cap-card-detail">{snap.capability.detail}</code>
+                )}
+                <input
+                  className="cap-card-answer"
+                  value={capAnswer}
+                  onChange={(event) => setCapAnswer(event.target.value)}
+                  placeholder="Optional answer or value — never paste a secret unless you chose to"
+                  spellCheck={false}
+                  autoComplete="off"
+                  disabled={capBusy}
+                />
+                <div className="cap-card-actions">
+                  <button
+                    type="button"
+                    className="btn primary"
+                    disabled={capBusy}
+                    onClick={() => void resolveCapability("allow", "once")}
+                  >
+                    ALLOW ONCE
+                  </button>
+                  {snap.capability.folder && (
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={capBusy}
+                      onClick={() => void resolveCapability("allow", "project")}
+                      title="Remember this grant for the project folder"
+                    >
+                      ALLOW FOR PROJECT
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={capBusy}
+                    onClick={() => void resolveCapability("deny", "once")}
+                  >
+                    DENY
+                  </button>
+                </div>
+                {capError && <div className="chat-folder-error">{capError}</div>}
+              </div>
+            )}
           {busy && !runningHere && (
             <div className="chat-busy-banner">
               Board busy with another run — this input unlocks when it finishes.
@@ -913,6 +1047,15 @@ export function ChatModal({
           <div className="chat-composer-foot">
             <button
               type="button"
+              className="btn chat-refine-btn"
+              onClick={() => void refineDraft()}
+              disabled={locked || refineBusy || !draft.trim()}
+              title="Rewrite the draft into a testable brief (goal, deliverable, acceptance tests) without running the board"
+            >
+              {refineBusy ? "REFINING…" : "REFINE PROMPT"}
+            </button>
+            <button
+              type="button"
               className={`chat-think-toggle ${thinkOn ? "chat-think-toggle-on" : ""}`}
               onClick={toggleThink}
               disabled={locked}
@@ -933,6 +1076,7 @@ export function ChatModal({
             </span>
             <span>{draft.length > 0 ? `${draft.length.toLocaleString()} chars` : ""}</span>
           </div>
+          {refineNote && <div className="chat-refine-note">{refineNote}</div>}
         </section>
       </div>
     </Modal>

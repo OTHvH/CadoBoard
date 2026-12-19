@@ -28,6 +28,7 @@ function protectedName(name: string): boolean {
 interface DirEntry {
   name: string;
   isDirectory(): boolean;
+  isFile(): boolean;
 }
 
 function isWindows(): boolean {
@@ -237,6 +238,10 @@ export class FolderStore {
     if (isWindows() && /^[a-zA-Z]:$/.test(raw)) {
       return "pick a folder inside a drive, not the drive itself";
     }
+    // Self-improvement worktrees live under workspace/self and are allowed even
+    // though the app root is otherwise protected.
+    const selfRoot = join(resolve(this.appRoot), "workspace", "self");
+    if (samePath(target, selfRoot) || isInside(selfRoot, target)) return null;
     const driveRoot = resolve(parse(target).root);
     if (samePath(target, driveRoot)) {
       return "pick a folder inside a drive, not the drive root";
@@ -382,6 +387,61 @@ export class ScopedFolder {
     if (lines.length === 0) return `files in ${label}: (empty)`;
     const suffix = sorted.length > MAX_LIST_ENTRIES ? `\n… (${sorted.length - MAX_LIST_ENTRIES} more)` : "";
     return `files in ${label}:\n${lines.join("\n")}${suffix}`;
+  }
+
+  /**
+   * A real on-disk snapshot (path, size, mtime) taken at the start of a run.
+   * Pinned to the blackboard so follow-ups answer "what is in the folder" from
+   * disk instead of from the files this run happened to write.
+   */
+  async tree(opts: { depth?: number; limit?: number } = {}): Promise<string> {
+    const maxDepth = Math.max(1, Math.min(4, opts.depth ?? 3));
+    const limit = Math.max(1, Math.min(400, opts.limit ?? 160));
+    const lines: string[] = [];
+    let truncated = false;
+
+    const walk = async (dir: string, rel: string, depth: number): Promise<void> => {
+      if (lines.length >= limit) {
+        truncated = true;
+        return;
+      }
+      let entries: DirEntry[];
+      try {
+        entries = await readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      entries.sort((a, b) => {
+        const dirDiff = Number(b.isDirectory()) - Number(a.isDirectory());
+        return dirDiff !== 0 ? dirDiff : a.name.localeCompare(b.name);
+      });
+      for (const entry of entries) {
+        if (lines.length >= limit) {
+          truncated = true;
+          return;
+        }
+        if (protectedName(entry.name)) continue;
+        const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+        const abs = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          lines.push(`${childRel}/`);
+          if (depth < maxDepth) await walk(abs, childRel, depth + 1);
+        } else if (entry.isFile()) {
+          try {
+            const info = await lstat(abs);
+            const stamp = new Date(info.mtimeMs).toISOString().slice(0, 16).replace("T", " ");
+            lines.push(`${childRel} (${info.size} B, ${stamp})`);
+          } catch {
+            lines.push(childRel);
+          }
+        }
+      }
+    };
+
+    await walk(this.root, "", 1);
+    if (lines.length === 0) return "(the folder is empty)";
+    const suffix = truncated ? `\n… truncated at ${limit} entries` : "";
+    return lines.join("\n") + suffix;
   }
 
   async read(relPath: string): Promise<string> {

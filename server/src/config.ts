@@ -113,6 +113,13 @@ export const config = {
     folders: resolve(ROOT, "workspace", "folders.json"),
     /** Legitimate free-tier offers found by research (no secrets stored). */
     offers: resolve(ROOT, "workspace", "offers.json"),
+    /** Scoped autonomy grants (exec/install/network per project). */
+    permissions: resolve(ROOT, "workspace", "permissions.json"),
+    /** Append-only command audit trail. */
+    audit: resolve(ROOT, "workspace", "audit.jsonl"),
+    /** Self-improvement backlog + worktrees. */
+    backlog: resolve(ROOT, "workspace", "backlog.json"),
+    selfRoot: resolve(ROOT, "workspace", "self"),
   },
 
   /**
@@ -177,6 +184,52 @@ export const config = {
   },
 
   tickMs: 1200,
+} as const;
+
+/* ------------------------- autonomy: bench + self ------------------------- */
+
+const autonomyLevels = ["ask", "project", "self", "idle"] as const;
+const rawAutonomy = (process.env.AUTONOMY ?? "self").trim().toLowerCase();
+
+export const configExtra = {
+  /**
+   * How much the board may do without asking. "self" = full autonomy inside a
+   * granted project folder (exec, install, network); anything outside it asks.
+   */
+  autonomy: (autonomyLevels as readonly string[]).includes(rawAutonomy)
+    ? (rawAutonomy as (typeof autonomyLevels)[number])
+    : "self",
+
+  /** The TEST BENCH: real command execution with an allowlist and audit trail. */
+  bench: {
+    enabled: process.env.BENCH_ENABLED !== "0",
+    timeoutMs: positiveInt(process.env.BENCH_TIMEOUT_MS, 60_000, 1000, 600_000),
+    maxOutput: positiveInt(process.env.BENCH_MAX_OUTPUT, 8_000, 500, 60_000),
+    allowNetwork: process.env.BENCH_NETWORK !== "0",
+    allowInstall: process.env.BENCH_INSTALL !== "0",
+    allowScripts: process.env.BENCH_INSTALL_SCRIPTS !== "0",
+    /** Commands a single run may execute before it must stop and report. */
+    maxCommands: positiveInt(process.env.BENCH_MAX_COMMANDS, 12, 1, 60),
+  },
+
+  /** Per-run guards so a stuck loop cannot burn the whole daily budget. */
+  run: {
+    tokenBudget: positiveInt(process.env.RUN_TOKEN_BUDGET, 60_000, 5_000, 1_000_000),
+    maxMs: positiveInt(process.env.RUN_MAX_MS, 600_000, 30_000, 3_600_000),
+    /** Stop when two attempts gain less than this many critic points. */
+    stallDelta: positiveInt(process.env.RUN_STALL_DELTA, 5, 0, 100),
+  },
+
+  /** Idle self-improvement: audit the repo, work in a worktree, queue a diff. */
+  self: {
+    enabled: process.env.SELF_ENABLED !== "0",
+    auto: process.env.SELF_AUTO !== "0",
+    /** Never merge automatically unless explicitly enabled. */
+    apply: process.env.SELF_APPLY === "1",
+    idleMinutes: positiveInt(process.env.SELF_IDLE_MINUTES, 15, 1, 1440),
+    maxRunsDay: positiveInt(process.env.SELF_MAX_RUNS_DAY, 3, 0, 50),
+    maxTokensDay: positiveInt(process.env.SELF_MAX_TOKENS_DAY, 200_000, 0, 5_000_000),
+  },
 } as const;
 
 export type Config = typeof config;

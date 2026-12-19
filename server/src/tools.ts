@@ -18,6 +18,22 @@ export interface ToolContext {
   askAgent: (target: string, question: string) => Promise<string>;
   /** Hand a small self-contained task to a keyless free subagent. */
   delegate: (worker: string, task: string) => Promise<string>;
+  /** Execute one command through the TEST BENCH (folder runs only). */
+  run?: (input: {
+    cmd: string;
+    args?: string[];
+    timeoutMs?: number;
+    net?: boolean;
+    cwd?: string;
+  }) => Promise<string>;
+  /** Pause the run and ask the operator for a capability or a decision. */
+  requestCapability?: (input: {
+    kind: "exec" | "install" | "network" | "input" | "env" | "write";
+    need: string;
+    reason: string;
+    detail?: string;
+  }) => Promise<string>;
+  askUser?: (input: { question: string; options?: string[] }) => Promise<string>;
 }
 
 const DEFINITIONS: Record<string, any> = {
@@ -108,7 +124,53 @@ const DEFINITIONS: Record<string, any> = {
       },
     },
   },
+  request_capability: {
+    type: "function",
+    function: {
+      name: "request_capability",
+      description:
+        "Ask the operator for something you cannot do yet: run a command, install packages, use the network, or supply a value/env var. The run pauses and the operator sees an approve/deny card. Use this instead of guessing or looping.",
+      parameters: {
+        type: "object",
+        properties: {
+          kind: {
+            type: "string",
+            enum: ["exec", "install", "network", "input", "env", "write"],
+          },
+          need: { type: "string", description: "Short label, e.g. 'network access for collector/index.js'." },
+          reason: { type: "string", description: "Why it is needed and what you will do with it." },
+          detail: { type: "string", description: "Command, path or env var name involved. Never a secret value." },
+        },
+        required: ["kind", "need", "reason"],
+      },
+    },
+  },
+  ask_user: {
+    type: "function",
+    function: {
+      name: "ask_user",
+      description:
+        "Ask the operator one clarifying question when the request is genuinely ambiguous. The run pauses until they answer. Do not use it for things you can verify yourself.",
+      parameters: {
+        type: "object",
+        properties: {
+          question: { type: "string", description: "One focused question." },
+          options: {
+            type: "array",
+            items: { type: "string" },
+            description: "Optional short answer choices.",
+          },
+        },
+        required: ["question"],
+      },
+    },
+  },
 };
+
+/** Tools every chip may call regardless of its manifest. */
+export function alwaysToolsFor(): any[] {
+  return [DEFINITIONS.request_capability, DEFINITIONS.ask_user].filter(Boolean);
+}
 
 export function toolsFor(names: string[]): any[] {
   return names.map((name) => DEFINITIONS[name]).filter(Boolean);
@@ -173,6 +235,30 @@ const FOLDER_DEFINITIONS: any[] = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "run",
+      description:
+        "Run a real command in the active build folder through the TEST BENCH and see its exit code and output. Allowed: node <file>, node --check <file>, npm install, npm run <script>, npm test, npx --no-install <bin>, python <file>, and read-only git. Use it to verify your work instead of claiming it works.",
+      parameters: {
+        type: "object",
+        properties: {
+          cmd: { type: "string", description: "node, npm, npx, python or git." },
+          args: {
+            type: "array",
+            items: { type: "string" },
+            description: "Arguments, e.g. [\"--check\", \"collector/index.js\"].",
+          },
+          cwd: { type: "string", description: "Optional subfolder inside the project." },
+          timeoutMs: { type: "integer", description: "Timeout in milliseconds (default 60000)." },
+          net: { type: "boolean", description: "True only if this command needs the network." },
+          reason: { type: "string", description: "One line: what you are verifying." },
+        },
+        required: ["cmd"],
+      },
+    },
+  },
 ];
 
 export function folderToolsFor(): any[] {
@@ -232,6 +318,62 @@ export async function runTool(
       const task = String(args.task ?? "").trim();
       if (!worker || !task) return "rejected: worker and task are required";
       return ctx.delegate(worker, task);
+    }
+
+    case "run": {
+      if (!ctx.run) return "rejected: the test bench is only available in a project folder";
+      const cmd = String(args.cmd ?? "").trim();
+      if (!cmd) return "rejected: cmd is required";
+      const rawArgs = Array.isArray(args.args) ? args.args.map((entry: unknown) => String(entry)) : [];
+      const timeoutMs = Number(args.timeoutMs);
+      const net = args.net === true;
+      const cwd = typeof args.cwd === "string" ? args.cwd : undefined;
+      try {
+        return await ctx.run({
+          cmd,
+          args: rawArgs,
+          ...(Number.isFinite(timeoutMs) && timeoutMs > 0 ? { timeoutMs } : {}),
+          ...(net ? { net: true } : {}),
+          ...(cwd ? { cwd } : {}),
+        });
+      } catch (error) {
+        return `error: ${(error as Error).message}`;
+      }
+    }
+
+    case "request_capability": {
+      if (!ctx.requestCapability) return "rejected: capability requests are unavailable";
+      const kind = String(args.kind ?? "").trim().toLowerCase();
+      const allowed = ["exec", "install", "network", "input", "env", "write"];
+      if (!allowed.includes(kind)) return "rejected: kind must be one of exec, install, network, input, env, write";
+      const need = String(args.need ?? "").trim();
+      const reason = String(args.reason ?? "").trim();
+      if (!need || !reason) return "rejected: need and reason are required";
+      const detail = typeof args.detail === "string" ? args.detail.trim() : "";
+      try {
+        return await ctx.requestCapability({
+          kind: kind as "exec" | "install" | "network" | "input" | "env" | "write",
+          need,
+          reason,
+          ...(detail ? { detail } : {}),
+        });
+      } catch (error) {
+        return `error: ${(error as Error).message}`;
+      }
+    }
+
+    case "ask_user": {
+      if (!ctx.askUser) return "rejected: questions are unavailable";
+      const question = String(args.question ?? "").trim();
+      if (!question) return "rejected: question is required";
+      const options = Array.isArray(args.options)
+        ? args.options.map((entry: unknown) => String(entry)).filter(Boolean).slice(0, 6)
+        : [];
+      try {
+        return await ctx.askUser({ question, ...(options.length ? { options } : {}) });
+      } catch (error) {
+        return `error: ${(error as Error).message}`;
+      }
     }
 
     case "list_files": {

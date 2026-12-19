@@ -59,11 +59,15 @@ Click **CHAT** in the top bar (the badge counts saved conversations) to open the
 
 - **Chat-style layout** — project folders and conversation history on the left, the active thread on the right, composer pinned at the bottom. `Enter` sends, `Shift+Enter` adds a new line.
 - **Project-scoped or general chats** — the left sidebar lists **project folders**; click one to open only that folder's conversations (`PROJECT CHATS`). **NEW CHAT IN THIS PROJECT** keeps the build target, and the bottom bar's **general chat** button switches back to a general chat with no folder access. Chats with no folder live only in the bottom-left **GENERAL CHATS** list, never mixed into project lists.
-- **Thinking mode toggle** — the composer foot toggle is ON by default: the board researches, plans, acts, critiques, refines and retries until the critic's criteria pass, and every step is kept as a visible trace on the reply. Switch to OFF (quick) for one pass with no research/retry loop. The choice is remembered per conversation via `POST /api/chat-mode`.
+- **Honest outcomes** — a reply is marked **verified** (`done`) only when the strict critic passes with real evidence; otherwise the bubble is **unverified**, **blocked** or **failed**, and it states what is still missing, why the loop stopped, and what commands actually ran. An exhausted budget never claims "done".
+- **TEST BENCH** — in a project-folder run the chips can call a `run` tool to execute real commands inside that folder through an argv-only allowlist (no shell): `node <file>`, `node --check`, `npm install`, `npm run <script>`, `npm test`, `npx --no-install`, `python <file>`, and read-only/known `git` subcommands. Output, exit code, time and timeout are recorded as evidence (`think.runs`, blackboard, critic, reply), every command is written to `workspace/audit.jsonl`, and env vars are scrubbed (no `.env`/provider keys).
+- **Capability requests** — when a chip needs something it does not have (exec/install/network/env or an ambiguous decision), it pauses and asks: a **NEEDS YOUR PERMISSION** card in Board Chat lets you **ALLOW ONCE**, **ALLOW FOR PROJECT** or **DENY**, with an optional answer. Unanswered requests expire instead of looping. Grants live in `workspace/permissions.json` (gitignored) and are editable per scope in the **SYSTEM → SELF** panel.
+- **REFINE PROMPT** — rewrites the composer draft into a testable brief (goal, deliverable, acceptance tests, non-goals) without running the board; flags disallowed requests such as leaked API keys. `POST /api/brief`.
+- **Thinking mode toggle** — the composer foot toggle is ON by default: the board researches, plans, acts, verifies, critiques, refines and retries until the critic's criteria pass, and every step is kept as a visible trace on the reply. Switch to OFF (quick) for one pass with no research/retry loop. The choice is remembered per conversation via `POST /api/chat-mode`.
 - **Live progress + live trace** — while the board works, a pending bubble shows the current phase, thinking attempt, critic score, active chips and elapsed seconds, and the **LIVE THINKING TRACE** panel streams each research/plan/act/critique/refine/retry step under it. After the reply, the trace is collapsed into a **THINKING TRACE** (or **QUICK RUN TRACE**) panel that expands from local history.
 - **Follow-ups remember context** — each new message hands the recent conversation (up to 10 messages / 5,000 characters) to BIOS and pins it on the blackboard as `chat:history`, so "multiply that by 3" refers to the answer before it.
 - **Remembered locally** — conversations (including their `thinking` mode, folder scope and message `think` traces) are appended to `archive/chats.jsonl` (survives restarts, replayed on boot). Each message is also recorded in the NVMe archive as a `chat` entry.
-- **Structured replies** — answered/failed pill, thinking/quick tag, attempt count, tokens, elapsed time, model label, `copy`, and `open run ↗` to jump to the archive.
+- **Structured replies** — verified/unverified/blocked/failed pill, thinking/quick tag, attempt count, tokens, elapsed time, model label, `copy`, and `open run ↗` to jump to the archive.
 - **No double popup** — chat runs do not trigger the standalone goal-complete popup; the answer already lands in the thread. A new chat or follow-up waits while the board is busy with another run.
 - **Keyboard-friendly** — `Esc` closes the popup, the composer keeps focus, and a new chat offers starter suggestions.
 - **API** — `POST /api/chat` accepts `message`, optional `conversationId`, optional `folder` (`""` clears it), and optional `thinking` (`false` = quick mode). `GET /api/chats` returns saved conversations and any active run; `GET /api/chats?folder=` filters to a project folder and `?folder=` (empty) to general chats only. `POST /api/chat-mode` with `{ conversationId, thinking }` persists a conversation's toggle.
@@ -74,9 +78,17 @@ Click **CHAT** in the top bar (the badge counts saved conversations) to open the
 2. Send a prompt such as “Build a playable tic-tac-toe game in a single HTML file.” The chips can list, read, and write project files in that folder. The reply lists the files actually written and can tell you how to open them.
 3. Keep chatting to revise the same project, switch to another recent folder, start **NEW CHAT IN THIS PROJECT**, or choose **general chat** in the bottom bar to send prompts without project access. Only project chats appear under their folder; general chats stay in the bottom-left list.
 
-Recent folders are saved in `workspace/folders.json`; the conversation remembers the target used on its last prompt. **Live builds can overwrite project files.** Prompts and project text the chips read may be sent to the configured model providers. CadoBoard writes files; it does not install dependencies or run generated code. Dry mode produces local starter templates and skips files that already exist.
+Recent folders are saved in `workspace/folders.json`; the conversation remembers the target used on its last prompt. **Live builds can overwrite project files**, and the TEST BENCH can run `npm install` (lifecycle scripts enabled by default via `BENCH_INSTALL_SCRIPTS=1`; set `0` or toggle `scripts` in a grant to pass `--ignore-scripts`) and project commands inside the selected folder. Network is allowed inside a granted folder; `net:false` commands get a dead proxy, which stops well-behaved clients but is not an OS-level sandbox. Prompts and project text the chips read may be sent to the configured model providers. Package installation and every command are audit-logged. Dry mode produces local starter templates and skips files that already exist; the bench can still be exercised directly on loopback via `POST /api/bench/run`.
 
 `POST /api/folder` with `{"path":"…"}` selects and remembers a folder. `GET /api/folders` lists recent folders, and `DELETE /api/folder` with `{"path":"…"}` forgets one without changing its files.
+
+### Self-improvement (`SYSTEM → SELF`)
+
+- **Audit** — a cheap read-only scan of the repo (git branch/commit/dirty state, `web/dist` freshness, file count, `TODO`/`FIXME` markers) writes findings into the backlog (`workspace/backlog.json`). Never reads `.env` or secrets.
+- **Backlog** — findings and operator-added items (kind, priority) appear in **SYSTEM → SELF**; run an item, remove it, or queue one by hand.
+- **Worktree runs** — each run starts an isolated git worktree under `workspace/self/` on a new branch `cado/self-…` and gives the board a self-improvement goal (read, edit, verify with `npm run typecheck` and `npm run build`). The live checkout is never edited by the run.
+- **Review then apply** — a verified run parks the branch with its report, diff stat and worktree for review. **APPLY** merges the branch into the live checkout only when the working tree is clean; **DISCARD** removes the worktree and branch. Nothing merges automatically (`SELF_APPLY=1` is reserved and still waits for review).
+- **Idle autonomy** — when the board has been idle for `SELF_IDLE_MINUTES` and caps allow, the daemon audits if needed and starts the next open item, bounded by `SELF_MAX_RUNS_DAY` and `SELF_MAX_TOKENS_DAY`. Live model only; dry mode refuses. Disable with `SELF_ENABLED=0` or disable auto-runs with `SELF_AUTO=0`.
 
 ### Goal bar and mission control
 
@@ -262,6 +274,10 @@ Runtime data stays on this PC and is gitignored:
 | `workspace/subagent-models.json` | Persisted per-worker model choices. |
 | `workspace/folders.json` | Recent local build folders. |
 | `workspace/offers.json` | Public free-tier offers found by research (no secrets). |
+| `workspace/permissions.json` | Per-scope autonomy grants (exec/install/network/scripts). |
+| `workspace/audit.jsonl` | Append-only record of every TEST BENCH command and self-apply merge. |
+| `workspace/backlog.json` | Self-improvement backlog and review reports. |
+| `workspace/self/` | Isolated git worktrees for self-improvement runs. |
 | `workspace/worker-token` | Auto-generated shared LAN worker token (never sent to browsers). |
 | `workspace/peripherals/`, `workspace/protocols/` | Agent-fabricated peripherals / workspace files. |
 | `workspace/.snapshots/` | Rollback snapshots (up to 30). |
@@ -287,6 +303,18 @@ Copy `.env.example` → `.env`.
 | `THINK_PASS_SCORE` | `80` | Critic score (40–100) required to accept the work. |
 | `THINK_RESEARCH` | `1` | Allow a live public-web research step when the goal needs current facts (`0` off). |
 | `THINK_RESEARCH_CALLS` | `2` | Hard cap on research calls per run. |
+| `RUN_TOKEN_BUDGET` | `60000` | Per-run token cap; exceeded runs stop honestly as unverified/unfinished. |
+| `RUN_MAX_MS` | `600000` | Per-run wall-clock cap. |
+| `RUN_STALL_DELTA` | `5` | Stop when two attempts gain fewer critic points than this. |
+| `AUTONOMY` | `self` | `ask` (never auto), `project`, `self` (exec/install/network auto inside a granted project folder; outside asks), `idle` (self plus idle self-work). |
+| `BENCH_ENABLED` | `1` | Enable the TEST BENCH `run` tool. |
+| `BENCH_TIMEOUT_MS` / `BENCH_MAX_OUTPUT` | `60000` / `8000` | Per-command timeout and output cap. |
+| `BENCH_MAX_COMMANDS` | `12` | Commands a single run may execute before it must report. |
+| `BENCH_INSTALL` / `BENCH_NETWORK` / `BENCH_INSTALL_SCRIPTS` | `1` / `1` / `1` | Allow installs, network, and npm lifecycle scripts (`0` = `--ignore-scripts`). |
+| `SELF_ENABLED` / `SELF_AUTO` | `1` / `1` | Self-improvement and idle auto-runs. |
+| `SELF_IDLE_MINUTES` | `15` | Idle time before an auto self-run starts. |
+| `SELF_MAX_RUNS_DAY` / `SELF_MAX_TOKENS_DAY` | `3` / `200000` | Daily caps on self-improvement runs and tokens. |
+| `SELF_APPLY` | `0` | Reserved; changes still wait for operator APPLY. |
 | `WORKER_CLAIM_MS` | `20000` | Worker long-poll timeout in ms. |
 | `WORKER_TASK_MS` | `90000` | How long the main waits per worker unit before falling back to local dispatch. |
 | `WORKER_OFFLINE_MS` | `45000` | Heartbeat silence before a worker is shown offline. |
@@ -316,6 +344,17 @@ All routes are served by the local Fastify server. Errors return `{ ok: false, r
 | `GET /api/chats` | `folder?` | `{ chats, active }` — saved conversations (newest first) and any running chat. Omit `folder` for all; `folder=…` returns only that project; empty `folder=` returns general chats only. |
 | `POST /api/chat` | `{ conversationId?, message, folder?, thinking? }` | Run one prompt through the whole board. Returns `{ ok, conversation, message }`; `conversationId` omitted starts a new conversation; `folder` (`""` clears) and `thinking` (`false` = quick) set the target/loop mode. |
 | `POST /api/chat-mode` | `{ conversationId, thinking }` | Persist a conversation's thinking/quick toggle. |
+| `POST /api/brief` | `{ text, folder? }` | Refine a draft prompt into a testable brief (no run). |
+| `POST /api/capability` | `{ id, decision: allow\|deny, scope?: once\|project, answer? }` | Answer a pending capability request and resume the paused run. |
+| `GET /api/permissions` | — | `{ permissions }` — saved per-scope grants. |
+| `POST /api/permissions` | `{ scope, exec?, install?, network?, scripts? }` | Update a grant for `global` or `project:<path>`. |
+| `GET /api/audit` | — | `{ audit }` — recent bench/self-apply command records. |
+| `POST /api/bench/run` | `{ cmd, args?, folder, cwd?, timeoutMs?, net? }` | Loopback-only direct TEST BENCH call; refusals return `ok: false` with a `blocked` reason. |
+| `GET /api/self` | — | Self-improvement state, health, backlog. |
+| `POST /api/self/audit` | — | Run the repo audit and merge findings. |
+| `POST /api/self/backlog` / `DELETE /api/self/backlog` | `{ title, detail?, kind?, priority? }` / `{ id }` | Add or remove a backlog item. |
+| `POST /api/self/run` | `{ id? }` | Start a self-improvement run in a fresh worktree. |
+| `POST /api/self/apply` / `POST /api/self/discard` | `{ id }` | Merge a reviewed branch into the live checkout / discard it. |
 | `POST /api/goal` | `{ text }` | Start a standalone board run. |
 | `POST /api/ask` | `{ agent, question }` | Ask one chip by id, or `sub:<worker>` for a free worker. |
 | `POST /api/extend` | — | Dispatch the NIC to fabricate one peripheral into the free PCIe slot. |
@@ -328,7 +367,7 @@ All routes are served by the local Fastify server. Errors return `{ ok: false, r
 | `POST /api/workers/heartbeat` | `{ id }` | Worker heartbeat. |
 | `POST /api/workers/claim` | `{ id }` | Long-poll for the next queued unit (`{ task }` or null). |
 | `POST /api/workers/result` | `{ id, taskId, ok, text, tokens, ms, error?, model? }` | Return a unit's result to the main PC. |
-| `WS /ws` | — | Push channel: `hello` snapshot, then `packet`, `agent`, `log`, `goal`, `busy`, `psu`, `cache`, `board`, `subagent`, `freepool`, `assignments`, `chat`, `archive`, `boot`, `pcs`, `offers`. |
+| `WS /ws` | — | Push channel: `hello` snapshot, then `packet`, `agent`, `log`, `goal`, `busy`, `psu`, `cache`, `board`, `subagent`, `freepool`, `assignments`, `chat`, `archive`, `boot`, `pcs`, `offers`, `capability`, `permissions`, `audit`, `self`. |
 
 ---
 
@@ -336,6 +375,7 @@ All routes are served by the local Fastify server. Errors return `{ ok: false, r
 
 - **Keys and the worker token never reach the browser.** The UI only talks to the local server's `/api` and `/ws`. `.env` is gitignored and never committed. The main PC sends LAN workers only task text and a chip system prompt — never Kado/OpenAI keys. Workers report only `access: boolean` and labels; any credential-like fields are dropped server-side. Free-subagent prompts are redacted of key-like strings and carry no blackboard/secrets by default.
 - **Free-tier offers are public information.** The offers list stores only public provider pages, limits and which rail is configured on this PC (`configured: boolean`) — never an API key value. Research uses one bounded NIC web lookup and refuses in dry mode; the UI opens official signup pages for you to sign up yourself.
+- **Autonomy is bounded and audited.** Grants are per scope (`global` or `project:<path>`); the TEST BENCH only runs an argv allowlist inside the project folder with a scrubbed environment (never `.env` keys or provider tokens), caps output/time/commands, and logs every command to `workspace/audit.jsonl`. `net:false` uses a dead HTTP proxy (not a hard OS sandbox). Self-work stays in `workspace/self` worktrees; the live checkout is only changed by your explicit APPLY on a clean tree.
 - **Local history stays local.** Board Chat history is written only to `archive/chats.jsonl` on this PC; there is no cloud sync or telemetry. It is gitignored so pushing the repo does not publish your conversations.
 - **Free models are public.** Kilo's free roster may log/train on prompts; the UI warns about this. Use Kado for anything private.
 - **Kado daily counters reset at UTC midnight** and stay in memory, so restarting the server resets the current meters. `archive/events.jsonl` is the durable record of the simulation; `runs/*.jsonl` is a per-session broadcast log.
